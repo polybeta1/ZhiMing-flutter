@@ -475,69 +475,112 @@ class _SourceProfileDetailDialogState
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final isCont = _profile.continuationFromChapter != null;
+    final compact = MediaQuery.sizeOf(context).width < 600;
+    final buttonStyle = compact
+        ? ButtonStyle(
+            visualDensity: VisualDensity.compact,
+            padding: const WidgetStatePropertyAll(
+              EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            ),
+          )
+        : null;
 
     return Dialog(
-      insetPadding: const EdgeInsets.all(24),
+      insetPadding: compact
+          ? const EdgeInsets.symmetric(horizontal: 12, vertical: 16)
+          : const EdgeInsets.all(24),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 820, maxHeight: 720),
         child: Column(
           children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(20, 16, 12, 8),
-              child: Row(
+              padding: EdgeInsets.fromLTRB(
+                compact ? 14 : 20,
+                14,
+                compact ? 8 : 12,
+                8,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Flexible(
-                              child: Text(
-                                _profile.title,
-                                style: Theme.of(context).textTheme.titleLarge,
-                                overflow: TextOverflow.ellipsis,
-                              ),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 4,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                Text(
+                                  _profile.title,
+                                  style: compact
+                                      ? Theme.of(context).textTheme.titleMedium
+                                      : Theme.of(context).textTheme.titleLarge,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: (isCont ? Colors.indigo : cs.primary)
+                                        .withValues(alpha: 0.12),
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                  child: Text(
+                                    isCont
+                                        ? '续写 · 截至第 ${_profile.continuationFromChapter} 章'
+                                        : '同人档案 · ${_profile.meta.totalChapters} 章',
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .labelSmall
+                                        ?.copyWith(
+                                          color: isCont
+                                              ? Colors.indigo
+                                              : cs.primary,
+                                        ),
+                                  ),
+                                ),
+                              ],
                             ),
-                            const SizedBox(width: 8),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color: (isCont ? Colors.indigo : cs.primary)
-                                    .withValues(alpha: 0.12),
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: Text(
-                                isCont
-                                    ? '续写 · 截至第 ${_profile.continuationFromChapter} 章'
-                                    : '同人档案 · ${_profile.meta.totalChapters} 章',
-                                style: Theme.of(context).textTheme.labelSmall
-                                    ?.copyWith(
-                                      color: isCont
-                                          ? Colors.indigo
-                                          : cs.primary,
-                                    ),
-                              ),
+                            const SizedBox(height: 4),
+                            Text(
+                              '${_profile.scanState.totalChunks} 块 · '
+                              'Token ${(_profile.scanState.tokensIn / 1000).toStringAsFixed(1)}k 入 / '
+                              '${(_profile.scanState.tokensOut / 1000).toStringAsFixed(1)}k 出',
+                              style: Theme.of(context).textTheme.bodySmall,
                             ),
                           ],
                         ),
-                        const SizedBox(height: 4),
-                        Text(
-                          '${_profile.scanState.totalChunks} 块 · '
-                          'Token ${(_profile.scanState.tokensIn / 1000).toStringAsFixed(1)}k 入 / '
-                          '${(_profile.scanState.tokensOut / 1000).toStringAsFixed(1)}k 出',
-                          style: Theme.of(context).textTheme.bodySmall,
-                        ),
-                      ],
-                    ),
+                      ),
+                      const SizedBox(width: 4),
+                      IconButton(
+                        tooltip: '删除档案',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: _deleteProfile,
+                        icon: Icon(Icons.delete_outline, color: cs.error),
+                      ),
+                      IconButton(
+                        tooltip: '关闭',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () => Navigator.of(context).pop(),
+                        icon: const Icon(Icons.close),
+                      ),
+                    ],
                   ),
+                  const SizedBox(height: 8),
                   Wrap(
                     spacing: 8,
+                    runSpacing: 8,
                     children: [
                       OutlinedButton.icon(
+                        style: buttonStyle,
                         onPressed: _pickStyle,
                         icon: const Icon(Icons.auto_fix_high, size: 16),
                         label: Text(
@@ -545,23 +588,16 @@ class _SourceProfileDetailDialogState
                         ),
                       ),
                       FilledButton.tonalIcon(
+                        style: buttonStyle,
                         onPressed: _createFanfic,
                         icon: const Icon(Icons.auto_stories, size: 16),
                         label: const Text('同人立项'),
                       ),
                       FilledButton.icon(
+                        style: buttonStyle,
                         onPressed: _createContinuation,
                         icon: const Icon(Icons.edit_note, size: 16),
                         label: const Text('以此续写'),
-                      ),
-                      IconButton(
-                        tooltip: '删除档案',
-                        onPressed: _deleteProfile,
-                        icon: Icon(Icons.delete_outline, color: cs.error),
-                      ),
-                      IconButton(
-                        onPressed: () => Navigator.of(context).pop(),
-                        icon: const Icon(Icons.close),
                       ),
                     ],
                   ),
@@ -683,20 +719,37 @@ class _SourceProfileDetailDialogState
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        _profile.characters[i].name,
-                        style: Theme.of(context).textTheme.titleSmall,
-                      ),
-                      if (_profile.characters[i].aliases.isNotEmpty) ...[
-                        const SizedBox(width: 8),
-                        Text(
-                          '(${_profile.characters[i].aliases.join(" / ")})',
-                          style: Theme.of(context).textTheme.bodySmall,
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.only(top: 4),
+                          child: Wrap(
+                            spacing: 6,
+                            runSpacing: 2,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              Text(
+                                _profile.characters[i].name,
+                                style: Theme.of(context).textTheme.titleSmall,
+                              ),
+                              if (_profile.characters[i].aliases.isNotEmpty)
+                                Text(
+                                  '(${_profile.characters[i].aliases.join(" / ")})',
+                                  style: Theme.of(context).textTheme.bodySmall
+                                      ?.copyWith(
+                                        color: Theme.of(
+                                          context,
+                                        ).colorScheme.onSurfaceVariant,
+                                      ),
+                                ),
+                            ],
+                          ),
                         ),
-                      ],
-                      const Spacer(),
+                      ),
                       IconButton(
+                        tooltip: '删除人物',
+                        visualDensity: VisualDensity.compact,
                         icon: const Icon(Icons.delete_outline, size: 18),
                         onPressed: () {
                           final list = [..._profile.characters]..removeAt(i);

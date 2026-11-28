@@ -255,30 +255,64 @@ class _SourceLibraryPageState extends ConsumerState<SourceLibraryPage> {
         .delete(BlobKinds.scanTask, task.profileId);
   }
 
+  Future<void> _deleteProfile(SourceNovelProfileData profile) async {
+    final ok = await showZmConfirmDialog(
+      context,
+      title: '删除「${profile.title}」原作档案？',
+      message: '档案下的人物、时间线、世界观及关联原文缓存将被彻底清理，引用该档案的同人书会自动解绑。',
+      confirmLabel: '删除',
+      destructive: true,
+    );
+    if (!ok || !mounted) return;
+    await ref
+        .read(appDatabaseProvider)
+        .deleteSourceProfileCompletely(profile.id, ref.read(blobStoreProvider));
+    if (mounted) {
+      showZmSnackBar(context, '已删除原作档案《${profile.title}》');
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final profilesAsync = ref.watch(sourceProfilesStreamProvider);
     final tasksAsync = ref.watch(scanTasksStreamProvider);
     final cs = Theme.of(context).colorScheme;
+    final compact = MediaQuery.sizeOf(context).width < 480;
 
     return Scaffold(
       appBar: AppBar(
         title: const Text('原作库'),
         actions: [
           Padding(
-            padding: const EdgeInsets.only(right: 8),
+            padding: EdgeInsets.only(right: compact ? 6 : 8),
             child: OutlinedButton.icon(
+              style: compact
+                  ? const ButtonStyle(
+                      visualDensity: VisualDensity.compact,
+                      padding: WidgetStatePropertyAll(
+                        EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      ),
+                    )
+                  : null,
               onPressed: _openContinuationImport,
               icon: const Icon(Icons.edit_note, size: 18),
               label: const Text('续写导入'),
             ),
           ),
           Padding(
-            padding: const EdgeInsets.only(right: 16),
+            padding: EdgeInsets.only(right: compact ? 10 : 16),
             child: FilledButton.icon(
+              style: compact
+                  ? const ButtonStyle(
+                      visualDensity: VisualDensity.compact,
+                      padding: WidgetStatePropertyAll(
+                        EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      ),
+                    )
+                  : null,
               onPressed: _importFanficSource,
               icon: const Icon(Icons.upload_file, size: 18),
-              label: const Text('导入原作分析'),
+              label: Text(compact ? '导入分析' : '导入原作分析'),
             ),
           ),
         ],
@@ -304,40 +338,98 @@ class _SourceLibraryPageState extends ConsumerState<SourceLibraryPage> {
                         color: cs.primary.withValues(alpha: 0.25),
                       ),
                     ),
-                    child: Row(
-                      children: [
-                        Icon(Icons.history_toggle_off, color: cs.primary),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
+                    child: compact
+                        ? Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              Text(
-                                '未完成的分析任务：${task.title}',
-                                style: Theme.of(context).textTheme.titleSmall,
+                              Row(
+                                children: [
+                                  Icon(
+                                    Icons.history_toggle_off,
+                                    color: cs.primary,
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          '未完成的分析任务：${task.title}',
+                                          style: Theme.of(
+                                            context,
+                                          ).textTheme.titleSmall,
+                                        ),
+                                        Text(
+                                          '${task.isContinuation ? "续写深度分析" : "原作同人分析"} · '
+                                          '${ScanMode.fromRaw(task.mode).label} · 共 ${task.totalChunks} 块',
+                                          style: Theme.of(
+                                            context,
+                                          ).textTheme.bodySmall,
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
                               ),
-                              Text(
-                                '${task.isContinuation ? "续写深度分析" : "原作同人分析"} · '
-                                '${ScanMode.fromRaw(task.mode).label} · 共 ${task.totalChunks} 块',
-                                style: Theme.of(context).textTheme.bodySmall,
+                              const SizedBox(height: 8),
+                              Wrap(
+                                spacing: 8,
+                                alignment: WrapAlignment.end,
+                                children: [
+                                  TextButton(
+                                    onPressed: () => _discardScanTask(task),
+                                    child: Text(
+                                      '放弃',
+                                      style: TextStyle(color: cs.error),
+                                    ),
+                                  ),
+                                  FilledButton.tonal(
+                                    onPressed: () => _resumeScanTask(task),
+                                    child: const Text('继续分析'),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          )
+                        : Row(
+                            children: [
+                              Icon(Icons.history_toggle_off, color: cs.primary),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      '未完成的分析任务：${task.title}',
+                                      style: Theme.of(
+                                        context,
+                                      ).textTheme.titleSmall,
+                                    ),
+                                    Text(
+                                      '${task.isContinuation ? "续写深度分析" : "原作同人分析"} · '
+                                      '${ScanMode.fromRaw(task.mode).label} · 共 ${task.totalChunks} 块',
+                                      style: Theme.of(
+                                        context,
+                                      ).textTheme.bodySmall,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              TextButton(
+                                onPressed: () => _discardScanTask(task),
+                                child: Text(
+                                  '放弃',
+                                  style: TextStyle(color: cs.error),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              FilledButton.tonal(
+                                onPressed: () => _resumeScanTask(task),
+                                child: const Text('继续分析'),
                               ),
                             ],
                           ),
-                        ),
-                        TextButton(
-                          onPressed: () => _discardScanTask(task),
-                          child: Text(
-                            '放弃',
-                            style: TextStyle(color: cs.error),
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        FilledButton.tonal(
-                          onPressed: () => _resumeScanTask(task),
-                          child: const Text('继续分析'),
-                        ),
-                      ],
-                    ),
                   );
                 },
               ),
@@ -399,7 +491,7 @@ class _SourceLibraryPageState extends ConsumerState<SourceLibraryPage> {
                     maxCrossAxisExtent: 420,
                     mainAxisSpacing: 14,
                     crossAxisSpacing: 14,
-                    mainAxisExtent: 176,
+                    mainAxisExtent: 184,
                   ),
                   itemCount: profiles.length,
                   itemBuilder: (context, index) {
@@ -454,6 +546,8 @@ class _SourceLibraryPageState extends ConsumerState<SourceLibraryPage> {
                             '事件 ${p.timeline.length} · '
                             '世界观 ${p.worldbuilding.length}'
                             '${p.openThreads.isNotEmpty ? " · 伏笔 ${p.openThreads.length}" : ""}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: Theme.of(context).textTheme.bodySmall,
                           ),
                           const SizedBox(height: 4),
@@ -461,13 +555,25 @@ class _SourceLibraryPageState extends ConsumerState<SourceLibraryPage> {
                             'Token ${(p.scanState.tokensIn / 1000).toStringAsFixed(1)}k 入 / '
                             '${(p.scanState.tokensOut / 1000).toStringAsFixed(1)}k 出'
                             '${p.styleProfileId != null ? " · 已绑文风" : ""}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: Theme.of(context).textTheme.bodySmall
                                 ?.copyWith(color: cs.onSurfaceVariant),
                           ),
                           const Spacer(),
                           Row(
-                            mainAxisAlignment: MainAxisAlignment.end,
                             children: [
+                              IconButton(
+                                tooltip: '删除档案',
+                                visualDensity: VisualDensity.compact,
+                                icon: Icon(
+                                  Icons.delete_outline,
+                                  size: 20,
+                                  color: cs.error,
+                                ),
+                                onPressed: () => _deleteProfile(p),
+                              ),
+                              const Spacer(),
                               TextButton(
                                 onPressed: () => SourceProfileDetailDialog.show(
                                   context,
@@ -475,8 +581,15 @@ class _SourceLibraryPageState extends ConsumerState<SourceLibraryPage> {
                                 ),
                                 child: const Text('查看/编辑'),
                               ),
-                              const SizedBox(width: 6),
+                              const SizedBox(width: 4),
                               FilledButton.tonal(
+                                style: compact
+                                    ? const ButtonStyle(
+                                        padding: WidgetStatePropertyAll(
+                                          EdgeInsets.symmetric(horizontal: 14),
+                                        ),
+                                      )
+                                    : null,
                                 onPressed: () async {
                                   final nid = await ref
                                       .read(sourceAndStyleBridgeProvider)
