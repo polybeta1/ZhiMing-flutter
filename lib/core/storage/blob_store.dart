@@ -155,6 +155,7 @@ class BlobStore {
 abstract final class BlobKinds {
   static const String continuation = 'continuations';
   static const String scanTask = 'scan_tasks';
+  static const String draftBranches = 'draft_branches';
 }
 
 final blobStoreProvider = Provider<BlobStore>((ref) => BlobStore());

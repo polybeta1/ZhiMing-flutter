@@ -30,11 +30,13 @@ import '../../core/widgets/zm_widgets.dart';
 import '../../domain/models/novel_domain.dart';
 import '../../domain/writing/chapter_ledger.dart';
 import '../../domain/writing/context_builder.dart';
+import '../../domain/writing/draft_candidates.dart';
 import '../../domain/writing/fact_review_service.dart';
 import '../../domain/writing/prose_checker.dart';
 import '../../domain/writing/writing_director_composer.dart';
 import '../../domain/writing/writing_director_config.dart';
 import '../app_settings/model_selector_sheet.dart';
+import 'draft_compare_dialog.dart';
 import 'fact_review_sheet.dart';
 
 /// 会话级文风选择三态（仅当前编辑会话生效，不落库）
@@ -63,6 +65,7 @@ class _ContinueRequest {
     required this.antiAIInline,
     this.instruction,
     this.effort,
+    this.variantCount = 1,
   });
 
   final bool isNewChapter;
@@ -70,6 +73,7 @@ class _ContinueRequest {
   final bool antiAIInline;
   final String? instruction;
   final ReasoningEffort? effort;
+  final int variantCount;
 }
 
 class _RewriteRequest {
@@ -78,12 +82,14 @@ class _RewriteRequest {
     required this.selection,
     this.instruction,
     this.effort,
+    this.variantCount = 1,
   });
 
   final String mode;
   final String selection;
   final String? instruction;
   final ReasoningEffort? effort;
+  final int variantCount;
 }
 
 /// 增强章节编辑器：
@@ -147,15 +153,33 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
   ReasoningEffort? _sessionEffort;
   SessionStyleMode _sessionStyle = const FollowBookStyle();
 
-  // AI 草稿流状态
-  bool _streaming = false;
-  String _draft = '';
+  // AI 多方案候选草稿状态
+  final List<DraftCandidate> _candidates = [];
+  int _activeCandidateIdx = 0;
+  int _draftRunGeneration = 0;
   List<String> _truncatedSections = const [];
-  String? _aiError;
   _ContinueRequest? _lastContinue;
   _RewriteRequest? _lastRewrite;
-  final _draftProgress = StreamProgressTracker();
-  CancelToken? _draftCancel;
+  List<LLMMessage>? _lastDraftMessages;
+  ProviderRecord? _lastDraftProvider;
+  ReasoningEffort? _lastDraftEffort;
+  int _archivedBranchCount = 0;
+
+  DraftCandidate? get _activeCandidate {
+    if (_candidates.isEmpty) return null;
+    final idx = _activeCandidateIdx.clamp(0, _candidates.length - 1);
+    return _candidates[idx];
+  }
+
+  bool get _streaming => _candidates.any((c) => c.streaming);
+
+  void _disposeCandidates() {
+    for (final c in _candidates) {
+      c.dispose();
+    }
+    _candidates.clear();
+    _activeCandidateIdx = 0;
+  }
 
   // 摘要流状态
   bool _summarizing = false;
@@ -183,9 +207,8 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
   void dispose() {
     _debounce?.cancel();
     unawaited(_flushSaveOnDispose());
-    _draftCancel?.cancel();
+    _disposeCandidates();
     _summaryCancel?.cancel();
-    _draftProgress.dispose();
     _summaryProgress.dispose();
     _textCtrl.removeListener(_onTextOrSelectionChanged);
     _textCtrl.dispose();
@@ -209,7 +232,10 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
 
   Future<void> _loadChapter(String chapterId) async {
     final generation = ++_chapterLoadGeneration;
-    setState(() => _loading = true);
+    setState(() {
+      _loading = true;
+      _archivedBranchCount = 0;
+    });
     final ch = await ref.read(appDatabaseProvider).getChapter(chapterId);
     if (!mounted ||
         generation != _chapterLoadGeneration ||
@@ -220,6 +246,27 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
     _textCtrl.text = ch?.content ?? '';
     _dirty = false;
     setState(() => _loading = false);
+    if (ch != null) {
+      unawaited(_refreshArchivedBranchCount(ch.id, generation));
+    }
+  }
+
+  Future<void> _refreshArchivedBranchCount(
+    String chapterId, [
+    int? expectedGeneration,
+  ]) async {
+    try {
+      final branches = await ref
+          .read(draftBranchStoreProvider)
+          .loadForChapter(chapterId);
+      if (!mounted) return;
+      if (expectedGeneration != null &&
+          expectedGeneration != _chapterLoadGeneration) {
+        return;
+      }
+      if (_chapter?.id != chapterId) return;
+      setState(() => _archivedBranchCount = branches.length);
+    } catch (_) {}
   }
 
   Future<void> _switchChapter(String chapterId) async {
@@ -307,16 +354,16 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
   }
 
   void _resetDraft() {
-    _draftCancel?.cancel();
-    _draftProgress.finish();
+    _draftRunGeneration++;
+    _disposeCandidates();
     unawaited(_disableWakelockSafely());
     setState(() {
-      _streaming = false;
-      _draft = '';
       _truncatedSections = const [];
-      _aiError = null;
       _lastContinue = null;
       _lastRewrite = null;
+      _lastDraftMessages = null;
+      _lastDraftProvider = null;
+      _lastDraftEffort = null;
     });
   }
 
@@ -333,6 +380,7 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
     final prefs = await SharedPreferences.getInstance();
     var antiAI = prefs.getBool('writing.antiai.inline') ?? false;
     var wordTarget = isNew ? 2000 : 1500;
+    var variantCount = 1;
     var effort = _sessionEffort;
     final instrCtrl = TextEditingController();
 
@@ -388,6 +436,32 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
                     hintText: isNew ? '例如：开篇以对话切入，节奏紧凑…' : '例如：本段偏动作推进，少写心理独白…',
                   ),
                 ),
+                const SizedBox(height: 10),
+                const Text('生成版数'),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    for (final n in const [1, 2, 3])
+                      ChoiceChip(
+                        label: Text(n == 1 ? '1 版' : '$n 版对比'),
+                        selected: variantCount == n,
+                        onSelected: (_) => setModal(() => variantCount = n),
+                      ),
+                  ],
+                ),
+                if (variantCount > 1)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      '首版预热 KV 缓存后并行生成其余版本，复用上下文前缀更省费提速',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: Theme.of(ctx).colorScheme.primary,
+                      ),
+                    ),
+                  ),
                 const SizedBox(height: 10),
                 EffortSelectorBar(
                   value: effort,
@@ -472,6 +546,7 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
                           ? null
                           : instrCtrl.text.trim(),
                       effort: effort,
+                      variantCount: variantCount,
                     ),
                   );
                 }
@@ -586,7 +661,12 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
       _lastRewrite = null;
       _truncatedSections = ctx.truncatedSections;
     });
-    await _runDraftStream(provider, msgs, effortOverride: req.effort);
+    await _runDraftStreams(
+      provider,
+      msgs,
+      variantCount: req.variantCount,
+      effortOverride: req.effort,
+    );
   }
 
   // ---- 划词精修 / 改写 / 润色 / 扩写 / 去AI味 ----
@@ -601,6 +681,7 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
         ? _selectedText
         : _textCtrl.text;
     var mode = presetMode;
+    var variantCount = 1;
     var effort = _sessionEffort;
     final selCtrl = TextEditingController(text: initialSelection);
     final instrCtrl = TextEditingController();
@@ -650,6 +731,32 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
                     ),
                   ),
                   const SizedBox(height: 10),
+                  const Text('生成版数'),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      for (final n in const [1, 2, 3])
+                        ChoiceChip(
+                          label: Text(n == 1 ? '1 版' : '$n 版对比'),
+                          selected: variantCount == n,
+                          onSelected: (_) => setModal(() => variantCount = n),
+                        ),
+                    ],
+                  ),
+                  if (variantCount > 1)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        '首版预热 KV 缓存后并行生成其余版本，复用上下文前缀更省费提速',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: Theme.of(ctx).colorScheme.primary,
+                        ),
+                      ),
+                    ),
+                  const SizedBox(height: 10),
                   EffortSelectorBar(
                     value: effort,
                     provider: provider,
@@ -676,6 +783,7 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
                         ? null
                         : instrCtrl.text.trim(),
                     effort: effort,
+                    variantCount: variantCount,
                   ),
                 );
               },
@@ -745,57 +853,213 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
       _lastContinue = null;
       _truncatedSections = const [];
     });
-    await _runDraftStream(provider, msgs, effortOverride: req.effort);
+    await _runDraftStreams(
+      provider,
+      msgs,
+      variantCount: req.variantCount,
+      effortOverride: req.effort,
+    );
   }
 
-  Future<void> _runDraftStream(
+  Future<void> _runDraftStreams(
     ProviderRecord provider,
     List<LLMMessage> messages, {
+    int variantCount = 1,
     ReasoningEffort? effortOverride,
   }) async {
-    _draftCancel?.cancel();
-    _draftCancel = CancelToken();
+    final runGen = ++_draftRunGeneration;
+    _disposeCandidates();
+
+    final count = variantCount.clamp(1, 3);
+    final effectiveEffort = effortOverride ?? _sessionEffort;
+    final frozenMessages = List<LLMMessage>.unmodifiable(messages);
+    final seed = DateTime.now().microsecondsSinceEpoch;
+    final created = [
+      for (var i = 0; i < count; i++)
+        DraftCandidate(
+          index: i,
+          id: '$seed-$i',
+          temperature: temperatureForVariant(provider.temperature, i),
+          effort: effectiveEffort,
+          modelName: provider.modelName,
+          cancelToken: CancelToken(),
+          streaming: true,
+          waitingWarmup: i > 0,
+        ),
+    ];
+
     setState(() {
-      _streaming = true;
-      _draft = '';
-      _aiError = null;
+      _lastDraftMessages = frozenMessages;
+      _lastDraftProvider = provider;
+      _lastDraftEffort = effectiveEffort;
+      _candidates.addAll(created);
+      _activeCandidateIdx = 0;
     });
-    _draftProgress.begin();
     await _enableWakelockSafely();
 
+    final kvWarmed = Completer<void>();
+    var firstFailedBeforeDelta = false;
+    final firstFuture = _streamCandidate(
+      created[0],
+      provider: provider,
+      messages: frozenMessages,
+      effort: effectiveEffort,
+      runGen: runGen,
+      onKvWarmed: () {
+        if (!kvWarmed.isCompleted) kvWarmed.complete();
+      },
+      onFailedBeforeDelta: () {
+        firstFailedBeforeDelta = true;
+      },
+    );
+
+    try {
+      if (created.length > 1) {
+        await kvWarmed.future;
+        if (!mounted || runGen != _draftRunGeneration) {
+          await firstFuture;
+          return;
+        }
+        final firstCancelled = created[0].cancelToken?.isCancelled ?? false;
+        if (firstFailedBeforeDelta || firstCancelled) {
+          setState(() {
+            for (var i = 1; i < created.length; i++) {
+              created[i].streaming = false;
+              created[i].waitingWarmup = false;
+              created[i].error = firstCancelled
+                  ? null
+                  : '首版请求失败，已跳过并行续刷';
+            }
+          });
+        } else {
+          final restFutures = <Future<void>>[];
+          for (var i = 1; i < created.length; i++) {
+            created[i].waitingWarmup = false;
+            restFutures.add(
+              _streamCandidate(
+                created[i],
+                provider: provider,
+                messages: frozenMessages,
+                effort: effectiveEffort,
+                runGen: runGen,
+              ),
+            );
+          }
+          if (mounted) setState(() {});
+          await Future.wait(restFutures);
+        }
+      }
+      await firstFuture;
+    } finally {
+      if (!_streaming) {
+        await _disableWakelockSafely();
+      }
+    }
+  }
+
+  Future<void> _addAnotherVariant() async {
+    final messages = _lastDraftMessages;
+    final provider = _lastDraftProvider ?? _activeProvider;
+    if (messages == null ||
+        provider == null ||
+        _streaming ||
+        _candidates.length >= 5) {
+      return;
+    }
+
+    final runGen = _draftRunGeneration;
+    final nextIdx = _candidates.length;
+    final candidate = DraftCandidate(
+      index: nextIdx,
+      id: '${DateTime.now().microsecondsSinceEpoch}-$nextIdx',
+      temperature: temperatureForVariant(provider.temperature, nextIdx),
+      effort: _lastDraftEffort,
+      modelName: provider.modelName,
+      cancelToken: CancelToken(),
+      streaming: true,
+    );
+
+    setState(() {
+      _candidates.add(candidate);
+      _activeCandidateIdx = nextIdx;
+    });
+    await _enableWakelockSafely();
+    await _streamCandidate(
+      candidate,
+      provider: provider,
+      messages: messages,
+      effort: _lastDraftEffort,
+      runGen: runGen,
+    );
+  }
+
+  Future<void> _streamCandidate(
+    DraftCandidate candidate, {
+    required ProviderRecord provider,
+    required List<LLMMessage> messages,
+    required ReasoningEffort? effort,
+    required int runGen,
+    VoidCallback? onKvWarmed,
+    VoidCallback? onFailedBeforeDelta,
+  }) async {
+    candidate.progress.begin();
     final buf = StringBuffer();
     var lastFlush = DateTime.fromMillisecondsSinceEpoch(0);
+    var sawDelta = false;
+
     try {
       final client = await createClientForProvider(
         provider,
         ref.read(apiKeyVaultProvider),
-        defaultReasoningEffort: effortOverride ?? _sessionEffort,
+        defaultReasoningEffort: effort,
       );
       await for (final ev in client.streamChat(
         messages,
         config: GenerationConfig(
-          temperature: provider.temperature,
+          temperature: candidate.temperature,
           maxTokens: provider.maxTokens,
           enablePromptCacheControl: true,
         ),
-        cancelToken: _draftCancel,
+        cancelToken: candidate.cancelToken,
       )) {
-        _draftProgress.handle(ev);
+        if (!mounted || runGen != _draftRunGeneration) break;
+        candidate.progress.handle(ev);
+        if (ev is ReasoningDelta || ev is ContentDelta) {
+          if (!sawDelta) {
+            sawDelta = true;
+            onKvWarmed?.call();
+          }
+        }
         if (ev is ContentDelta) {
           buf.write(ev.text);
           final now = DateTime.now();
           if (now.difference(lastFlush).inMilliseconds >= 100) {
             lastFlush = now;
-            if (mounted) setState(() => _draft = buf.toString());
+            candidate.text = buf.toString();
+            if (mounted && runGen == _draftRunGeneration) {
+              setState(() {});
+            }
           }
         }
       }
-      if (mounted) setState(() => _draft = buf.toString());
+      if (mounted && runGen == _draftRunGeneration) {
+        candidate.text = buf.toString();
+        setState(() {});
+      }
     } catch (e) {
-      if (mounted) setState(() => _aiError = '$e');
+      if (!sawDelta) onFailedBeforeDelta?.call();
+      if (mounted && runGen == _draftRunGeneration) {
+        candidate.error = '$e';
+        setState(() {});
+      }
     } finally {
-      final usage = _draftProgress.lastCompletedUsage;
-      _draftProgress.finish();
+      final usage = candidate.progress.lastCompletedUsage;
+      candidate.usage = usage;
+      candidate.progress.finish();
+      candidate.streaming = false;
+      candidate.waitingWarmup = false;
+      onKvWarmed?.call();
+
       if (usage != null) {
         unawaited(
           ref
@@ -809,26 +1073,96 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
                 novelId: widget.novelId,
                 chapterId: _chapter?.id,
                 chapterTitle: _chapter?.title,
-                effort: effortOverride ?? _sessionEffort,
+                effort: effort,
               ),
         );
       }
-      await _disableWakelockSafely();
-      if (mounted) setState(() => _streaming = false);
+      if (!_streaming) {
+        await _disableWakelockSafely();
+      }
+      if (mounted && runGen == _draftRunGeneration) {
+        setState(() {});
+      }
     }
   }
 
-  Future<void> _acceptDraft() async {
-    if (_streaming || _draft.isEmpty || _chapter == null) return;
+  ArchivedDraftBranch _toArchivedBranch(DraftCandidate candidate) {
+    final metrics = candidate.metrics;
+    final sourceMode = _lastRewrite != null
+        ? 'rewrite'
+        : (_lastContinue?.isNewChapter == true ? 'write' : 'continue');
+    final modeTitle = _lastRewrite != null
+        ? _lastRewrite!.mode
+        : (_lastContinue?.isNewChapter == true ? '撰写' : '续写');
+    return ArchivedDraftBranch(
+      id: '${DateTime.now().microsecondsSinceEpoch}-${candidate.index}',
+      chapterId: _chapter?.id ?? widget.chapterId,
+      label: '${candidate.label} · $modeTitle',
+      content: candidate.text,
+      sourceMode: sourceMode,
+      rewriteMode: _lastRewrite?.mode,
+      selection: _lastRewrite?.selection,
+      modelName: candidate.modelName,
+      temperature: candidate.temperature,
+      effortLabel: candidate.effort?.label,
+      reasoningText: candidate.reasoningText.trim().isEmpty
+          ? null
+          : candidate.reasoningText,
+      cacheHitPercent: metrics.cacheHitPercent,
+      proseIssueCount: metrics.proseIssueCount,
+      createdAt: DateTime.now(),
+    );
+  }
+
+  Future<int> _archiveCandidates(List<DraftCandidate> items) async {
+    final chapterId = _chapter?.id;
+    if (chapterId == null) return 0;
+    final valid = [
+      for (final c in items)
+        if (c.hasContent) _toArchivedBranch(c),
+    ];
+    if (valid.isEmpty) return 0;
+    try {
+      final updated = await ref
+          .read(draftBranchStoreProvider)
+          .addBranches(chapterId, valid);
+      if (mounted && _chapter?.id == chapterId) {
+        setState(() => _archivedBranchCount = updated.length);
+      }
+      return valid.length;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  Future<void> _acceptDraft({
+    int? candidateIndex,
+    bool archiveOthers = true,
+  }) async {
+    if (_candidates.isEmpty || _chapter == null) return;
+    final targetIdx = (candidateIndex ?? _activeCandidateIdx).clamp(
+      0,
+      _candidates.length - 1,
+    );
+    final target = _candidates[targetIdx];
+    final draftText = target.text;
+    if (target.streaming || draftText.trim().isEmpty) return;
+
     final repo = ref.read(novelRepositoryProvider);
+    final othersToArchive = archiveOthers
+        ? [
+            for (var i = 0; i < _candidates.length; i++)
+              if (i != targetIdx && _candidates[i].hasContent) _candidates[i],
+          ]
+        : const <DraftCandidate>[];
 
     if (_lastRewrite != null) {
       final selection = _lastRewrite!.selection;
       final confirmed = await showDiffConfirmDialog(
         context,
-        title: '确认应用「${_lastRewrite!.mode}」修改',
+        title: '确认应用${target.label}「${_lastRewrite!.mode}」修改',
         before: selection,
-        after: _draft,
+        after: draftText,
         confirmLabel: '建快照并替换',
       );
       if (!confirmed || !mounted) return;
@@ -859,7 +1193,7 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
           ),
         );
         if (action == 'copy') {
-          await Clipboard.setData(ClipboardData(text: _draft));
+          await Clipboard.setData(ClipboardData(text: draftText));
           if (mounted) showZmSnackBar(context, '草稿已复制到剪贴板');
         } else if (action == 'append') {
           await repo.takeSnapshot(
@@ -867,9 +1201,18 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
             content: currentText,
             triggerType: 'ai_insert',
           );
-          _textCtrl.text = '$currentText\n$_draft';
+          _textCtrl.text = '$currentText\n$draftText';
           await _saveNow();
+          final archivedCount = await _archiveCandidates(othersToArchive);
           _resetDraft();
+          if (mounted) {
+            showZmSnackBar(
+              context,
+              archivedCount > 0
+                  ? '已追加${target.label}（其余 $archivedCount 版已存入「废稿 / IF 线」）'
+                  : '已保存快照并追加到章末',
+            );
+          }
         }
         return;
       }
@@ -882,12 +1225,20 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
       final updated = currentText.replaceRange(
         idx,
         idx + selection.length,
-        _draft,
+        draftText,
       );
       _textCtrl.text = updated;
       await _saveNow();
+      final archivedCount = await _archiveCandidates(othersToArchive);
       _resetDraft();
-      if (mounted) showZmSnackBar(context, '已保存快照并完成替换');
+      if (mounted) {
+        showZmSnackBar(
+          context,
+          archivedCount > 0
+              ? '已应用${target.label}并保存快照（其余 $archivedCount 版已存入「废稿 / IF 线」）'
+              : '已保存快照并完成替换',
+        );
+      }
       return;
     }
 
@@ -897,10 +1248,18 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
       content: _textCtrl.text,
       triggerType: 'ai_insert',
     );
-    _textCtrl.text = '${_textCtrl.text}$_draft';
+    _textCtrl.text = '${_textCtrl.text}$draftText';
     await _saveNow();
+    final archivedCount = await _archiveCandidates(othersToArchive);
     _resetDraft();
-    if (mounted) showZmSnackBar(context, '已保存快照并采纳正文');
+    if (mounted) {
+      showZmSnackBar(
+        context,
+        archivedCount > 0
+            ? '已保存快照并采纳${target.label}（其余 $archivedCount 版已存入「废稿 / IF 线」）'
+            : '已保存快照并采纳正文',
+      );
+    }
   }
 
   Future<void> _regenerate() async {
@@ -1345,7 +1704,7 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
         appearance.editorPaperTheme.background ?? cs.surfaceContainerLowest;
     final paperFg = appearance.editorPaperTheme.foreground ?? cs.onSurface;
     final hasSelection = _selectedText.isNotEmpty && !ch.isOriginal;
-    final showDraft = _streaming || _draft.isNotEmpty || _aiError != null;
+    final showDraft = _candidates.isNotEmpty;
 
     return CallbackShortcuts(
       bindings: {
@@ -1511,6 +1870,22 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
                             tooltip: '版本快照',
                             icon: const Icon(Icons.history_rounded, size: 20),
                             onPressed: _openSnapshots,
+                          ),
+                          IconButton(
+                            tooltip: '废稿 / IF 线',
+                            icon: _archivedBranchCount > 0
+                                ? Badge.count(
+                                    count: _archivedBranchCount,
+                                    child: const Icon(
+                                      Icons.call_split_rounded,
+                                      size: 20,
+                                    ),
+                                  )
+                                : const Icon(
+                                    Icons.call_split_rounded,
+                                    size: 20,
+                                  ),
+                            onPressed: _openDraftBranchesSheet,
                           ),
                           if (widget.onToggleReferencePane != null)
                             IconButton(
@@ -1813,9 +2188,184 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
     );
   }
 
+  Future<void> _openDraftBranchesSheet() async {
+    final ch = _chapter;
+    if (ch == null) return;
+    final store = ref.read(draftBranchStoreProvider);
+    final repo = ref.read(novelRepositoryProvider);
+    await showDraftBranchArchiveSheet(
+      context,
+      chapterId: ch.id,
+      chapterTitle: ch.title,
+      isOriginal: ch.isOriginal,
+      store: store,
+      onChanged: () => unawaited(_refreshArchivedBranchCount(ch.id)),
+      onAppend: (branch) async {
+        if (!mounted || _chapter == null || _chapter!.isOriginal) return;
+        await repo.takeSnapshot(
+          chapterId: _chapter!.id,
+          content: _textCtrl.text,
+          triggerType: 'ai_insert',
+        );
+        final sep =
+            _textCtrl.text.isEmpty || _textCtrl.text.endsWith('\n')
+            ? ''
+            : '\n';
+        _textCtrl.text = '${_textCtrl.text}$sep${branch.content}';
+        await _saveNow();
+        if (mounted) {
+          showZmSnackBar(context, '已保存快照并追加分支「${branch.label}」到正文');
+        }
+      },
+      onReplaceWithDiff: (branch) async {
+        if (!mounted || _chapter == null || _chapter!.isOriginal) return;
+        final currentText = _textCtrl.text;
+        final sel = branch.selection;
+        final selIdx = (sel != null && sel.isNotEmpty)
+            ? currentText.indexOf(sel)
+            : -1;
+        final beforeText = selIdx != -1 ? sel! : currentText;
+        final confirmed = await showDiffConfirmDialog(
+          context,
+          title: '确认用分支「${branch.label}」替换${selIdx != -1 ? '原选区' : '本章正文'}',
+          before: beforeText,
+          after: branch.content,
+          confirmLabel: '建快照并替换',
+        );
+        if (!confirmed || !mounted || _chapter == null) return;
+
+        await repo.takeSnapshot(
+          chapterId: _chapter!.id,
+          content: currentText,
+          triggerType: 'ai_insert',
+        );
+        _textCtrl.text = selIdx != -1
+            ? currentText.replaceRange(
+                selIdx,
+                selIdx + sel!.length,
+                branch.content,
+              )
+            : branch.content;
+        await _saveNow();
+        if (mounted) {
+          showZmSnackBar(context, '已保存快照并应用分支「${branch.label}」');
+        }
+      },
+    );
+    if (mounted) {
+      await _refreshArchivedBranchCount(ch.id);
+    }
+  }
+
+  Future<void> _openDraftCompare() async {
+    if (_candidates.length < 2) return;
+    final left = _activeCandidateIdx.clamp(0, _candidates.length - 1);
+    final right = left == 0 ? 1 : 0;
+    final action = await showDraftCompareDialog(
+      context,
+      candidates: _candidates,
+      isRewrite: _lastRewrite != null,
+      rewriteMode: _lastRewrite?.mode,
+      initialLeftIndex: left,
+      initialRightIndex: right,
+    );
+    if (action == null || !mounted) return;
+    if (action.candidateIndex < 0 ||
+        action.candidateIndex >= _candidates.length) {
+      return;
+    }
+    if (action.kind == DraftCompareActionKind.accept) {
+      await _acceptDraft(
+        candidateIndex: action.candidateIndex,
+        archiveOthers: action.archiveOthers,
+      );
+    } else if (action.kind == DraftCompareActionKind.archiveSingle) {
+      final candidate = _candidates[action.candidateIndex];
+      final count = await _archiveCandidates([candidate]);
+      if (mounted && count > 0) {
+        showZmSnackBar(context, '已将${candidate.label}存入「废稿 / IF 线」');
+      }
+    }
+  }
+
+  void _showProseIssuesDialog(DraftCandidate candidate) {
+    final issues = candidate.metrics.proseIssues;
+    if (issues.isEmpty) return;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('${candidate.label} · 本地 AI 味快检 (${issues.length} 项)'),
+        content: SizedBox(
+          width: 440,
+          child: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (final issue in issues)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Text(
+                      '• ${issue.rule}：${issue.detail}',
+                      style: const TextStyle(fontSize: 13, height: 1.45),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('知道了'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDraftMetricPill(
+    BuildContext context, {
+    required String label,
+    required Color bg,
+    required Color fg,
+    VoidCallback? onTap,
+  }) {
+    final child = Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: 11,
+          fontWeight: FontWeight.w500,
+          color: fg,
+          fontFeatures: const [FontFeature.tabularFigures()],
+        ),
+      ),
+    );
+    if (onTap == null) return child;
+    return InkWell(
+      borderRadius: BorderRadius.circular(8),
+      onTap: onTap,
+      child: child,
+    );
+  }
+
   Widget _buildDraftCard(ColorScheme cs) {
+    final active = _activeCandidate;
+    if (active == null) return const SizedBox.shrink();
+    final metrics = active.metrics;
+    final maxCardHeight = math.min(
+      440.0,
+      MediaQuery.sizeOf(context).height * 0.54,
+    );
+
     return Container(
-      constraints: const BoxConstraints(maxHeight: 360),
+      constraints: BoxConstraints(maxHeight: maxCardHeight),
       margin: const EdgeInsets.all(10),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
@@ -1848,7 +2398,7 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
                       style: const TextStyle(fontWeight: FontWeight.w600),
                     ),
                     StreamingStatusChip(
-                      tracker: _draftProgress,
+                      tracker: active.progress,
                       hideWhenOutputting: true,
                     ),
                   ],
@@ -1856,9 +2406,106 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
               ),
               const SizedBox(width: 8),
               Text(
-                '${_draft.length} 字',
+                '${metrics.charCount} 字',
                 style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
               ),
+            ],
+          ),
+          if (_candidates.length > 1 ||
+              (!_streaming && _lastDraftMessages != null)) ...[
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                for (var i = 0; i < _candidates.length; i++)
+                  ChoiceChip(
+                    visualDensity: VisualDensity.compact,
+                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    selected: _activeCandidateIdx == i,
+                    onSelected: (_) => setState(() => _activeCandidateIdx = i),
+                    label: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          _candidates[i].label,
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        if (_candidates[i].streaming) ...[
+                          const SizedBox(width: 4),
+                          const SizedBox(
+                            width: 10,
+                            height: 10,
+                            child: CircularProgressIndicator(strokeWidth: 1.6),
+                          ),
+                        ] else if (_candidates[i].error != null &&
+                            !_candidates[i].hasContent) ...[
+                          const SizedBox(width: 4),
+                          Icon(
+                            Icons.error_outline_rounded,
+                            size: 13,
+                            color: cs.error,
+                          ),
+                        ] else ...[
+                          const SizedBox(width: 4),
+                          Text(
+                            '${_candidates[i].metrics.charCount}字',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                if (_lastDraftMessages != null && _candidates.length < 5)
+                  ActionChip(
+                    visualDensity: VisualDensity.compact,
+                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    tooltip: '复用 KV 前缀缓存再生成一版',
+                    avatar: const Icon(Icons.add_rounded, size: 15),
+                    label: const Text('再刷一版', style: TextStyle(fontSize: 12)),
+                    onPressed: _streaming ? null : _addAnotherVariant,
+                  ),
+              ],
+            ),
+          ],
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            children: [
+              _buildDraftMetricPill(
+                context,
+                label: 'T=${active.temperature.toStringAsFixed(2)}',
+                bg: cs.surfaceContainerHighest,
+                fg: cs.onSurfaceVariant,
+              ),
+              _buildDraftMetricPill(
+                context,
+                label: metrics.proseIssueCount == 0
+                    ? 'AI味 0'
+                    : 'AI味 ${metrics.proseIssueCount} ▾',
+                bg: metrics.proseIssueCount == 0
+                    ? Colors.green.withValues(alpha: 0.14)
+                    : Colors.orange.withValues(alpha: 0.16),
+                fg: metrics.proseIssueCount == 0
+                    ? Colors.green.shade700
+                    : Colors.orange.shade800,
+                onTap: metrics.proseIssues.isNotEmpty
+                    ? () => _showProseIssuesDialog(active)
+                    : null,
+              ),
+              if (metrics.cacheHitPercent != null &&
+                  metrics.cacheHitPercent! > 0)
+                _buildDraftMetricPill(
+                  context,
+                  label: '缓存 ${metrics.cacheHitPercent}%',
+                  bg: cs.primaryContainer.withValues(alpha: 0.7),
+                  fg: cs.onPrimaryContainer,
+                ),
             ],
           ),
           if (_truncatedSections.isNotEmpty)
@@ -1869,26 +2516,31 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
                 style: const TextStyle(fontSize: 11, color: Colors.orange),
               ),
             ),
-          if (_aiError != null)
+          if (active.error != null)
             Padding(
               padding: const EdgeInsets.only(top: 4),
               child: Text(
-                _aiError!,
+                active.error!,
                 style: TextStyle(fontSize: 12, color: cs.error),
               ),
             ),
           Padding(
             padding: const EdgeInsets.only(top: 6),
             child: ThinkingProcessCard(
-              tracker: _draftProgress,
-              maxExpandedHeight: 148,
+              key: ValueKey('thinking-${active.id}'),
+              tracker: active.progress,
+              maxExpandedHeight: 136,
             ),
           ),
           const SizedBox(height: 8),
           Expanded(
             child: SingleChildScrollView(
               child: SelectableText(
-                _draft.isEmpty && _streaming ? '等待生成内容…' : _draft,
+                active.waitingWarmup
+                    ? '等待首版预热 KV 缓存…'
+                    : (active.text.isEmpty && active.streaming
+                          ? '等待生成内容…'
+                          : active.text),
                 style: const TextStyle(fontSize: 14, height: 1.6),
               ),
             ),
@@ -1901,19 +2553,48 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
               runSpacing: 6,
               alignment: WrapAlignment.end,
               children: [
-                if (_streaming)
+                if (_streaming) ...[
+                  if (active.streaming)
+                    OutlinedButton(
+                      onPressed: active.cancel,
+                      child: const Text('停止当前'),
+                    ),
                   FilledButton.tonal(
-                    onPressed: () => _draftCancel?.cancel(),
-                    child: const Text('停止生成'),
-                  )
-                else ...[
+                    onPressed: () {
+                      for (final c in _candidates) {
+                        c.cancel();
+                      }
+                    },
+                    child: const Text('全部停止'),
+                  ),
+                ] else ...[
                   TextButton(onPressed: _resetDraft, child: const Text('放弃')),
+                  TextButton(
+                    onPressed: !active.hasContent
+                        ? null
+                        : () async {
+                            final count = await _archiveCandidates([active]);
+                            if (mounted && count > 0) {
+                              showZmSnackBar(
+                                context,
+                                '已将${active.label}存入「废稿 / IF 线」',
+                              );
+                            }
+                          },
+                    child: const Text('存为废稿'),
+                  ),
+                  if (_candidates.length >= 2)
+                    OutlinedButton.icon(
+                      onPressed: _openDraftCompare,
+                      icon: const Icon(Icons.compare_rounded, size: 16),
+                      label: const Text('并排对比'),
+                    ),
                   OutlinedButton(
                     onPressed: _regenerate,
                     child: const Text('重新生成'),
                   ),
                   FilledButton(
-                    onPressed: _draft.isEmpty ? null : _acceptDraft,
+                    onPressed: !active.hasContent ? null : () => _acceptDraft(),
                     child: Text(_lastRewrite != null ? 'Diff 对比并替换' : '采纳到正文'),
                   ),
                 ],
