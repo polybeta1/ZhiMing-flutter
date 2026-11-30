@@ -50,40 +50,58 @@ class _OutlineAndForeshadowViewState
 
   @override
   Widget build(BuildContext context) {
+    final compact = MediaQuery.sizeOf(context).width < 440;
+    final segBtn = SegmentedButton<int>(
+      showSelectedIcon: false,
+      style: compact
+          ? const ButtonStyle(
+              visualDensity: VisualDensity.compact,
+              padding: WidgetStatePropertyAll(
+                EdgeInsets.symmetric(horizontal: 4),
+              ),
+              textStyle: WidgetStatePropertyAll(TextStyle(fontSize: 12.5)),
+            )
+          : null,
+      segments: [
+        ButtonSegment(
+          value: 0,
+          label: const Text('卷章大纲', maxLines: 1),
+          icon: compact
+              ? null
+              : const Icon(Icons.format_list_numbered, size: 16),
+        ),
+        ButtonSegment(
+          value: 1,
+          label: const Text('伏笔台账', maxLines: 1),
+          icon: compact
+              ? null
+              : const Icon(Icons.bookmark_border_rounded, size: 16),
+        ),
+        ButtonSegment(
+          value: 2,
+          label: const Text('故事时间线', maxLines: 1),
+          icon: compact ? null : const Icon(Icons.timeline_rounded, size: 16),
+        ),
+      ],
+      selected: {_tab},
+      onSelectionChanged: (s) => setState(() => _tab = s.first),
+    );
+
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(
-            AppTokens.s4,
+          padding: EdgeInsets.fromLTRB(
+            compact ? 12 : AppTokens.s4,
             AppTokens.s3,
-            AppTokens.s4,
+            compact ? 12 : AppTokens.s4,
             AppTokens.s2,
           ),
-          child: SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: SegmentedButton<int>(
-              showSelectedIcon: false,
-              segments: const [
-                ButtonSegment(
-                  value: 0,
-                  label: Text('卷章大纲'),
-                  icon: Icon(Icons.format_list_numbered, size: 16),
+          child: compact
+              ? SizedBox(width: double.infinity, child: segBtn)
+              : SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: segBtn,
                 ),
-                ButtonSegment(
-                  value: 1,
-                  label: Text('伏笔台账'),
-                  icon: Icon(Icons.bookmark_border_rounded, size: 16),
-                ),
-                ButtonSegment(
-                  value: 2,
-                  label: Text('故事时间线'),
-                  icon: Icon(Icons.timeline_rounded, size: 16),
-                ),
-              ],
-              selected: {_tab},
-              onSelectionChanged: (s) => setState(() => _tab = s.first),
-            ),
-          ),
         ),
         Expanded(
           child: switch (_tab) {
@@ -528,10 +546,13 @@ class _VolumeCard extends ConsumerWidget {
               )
               .length;
 
+          final compact = MediaQuery.sizeOf(context).width < 440;
           return ExpansionTile(
             initiallyExpanded: true,
             title: Text(
               '第$index卷 · ${volume.name}',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
               style: const TextStyle(fontWeight: FontWeight.w600),
             ),
             subtitle: Text(
@@ -541,21 +562,39 @@ class _VolumeCard extends ConsumerWidget {
               ).textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant),
             ),
             trailing: Wrap(
-              spacing: 4,
+              spacing: compact ? 0 : 4,
               children: [
                 IconButton(
                   tooltip: '编辑卷纲与四维结构',
-                  icon: const Icon(Icons.edit_note_rounded),
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 32,
+                    minHeight: 32,
+                  ),
+                  icon: const Icon(Icons.edit_note_rounded, size: 20),
                   onPressed: onEditVolume,
                 ),
                 IconButton(
                   tooltip: '新增章节',
-                  icon: const Icon(Icons.add_circle_outline),
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 32,
+                    minHeight: 32,
+                  ),
+                  icon: const Icon(Icons.add_circle_outline, size: 20),
                   onPressed: onAddChapter,
                 ),
                 IconButton(
                   tooltip: '删除卷',
-                  icon: Icon(Icons.delete_outline, color: cs.error),
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 32,
+                    minHeight: 32,
+                  ),
+                  icon: Icon(Icons.delete_outline, size: 20, color: cs.error),
                   onPressed: onDeleteVolume,
                 ),
               ],
@@ -623,7 +662,11 @@ class _VolumeCard extends ConsumerWidget {
                         child: OutlinedButton.icon(
                           onPressed: onBatchOutline,
                           icon: const Icon(Icons.auto_awesome, size: 16),
-                          label: Text('AI 批量补全细纲（剩余 $missingCount 章，每次最多 5 章）'),
+                          label: Text(
+                            compact
+                                ? 'AI 批量补全细纲（剩 $missingCount 章）'
+                                : 'AI 批量补全细纲（剩余 $missingCount 章，每次最多 5 章）',
+                          ),
                         ),
                       ),
                     ],
@@ -1582,6 +1625,7 @@ class _ForeshadowListPaneState extends ConsumerState<_ForeshadowListPane> {
             ),
             child: Wrap(
               spacing: 8,
+              runSpacing: 6,
               children: [
                 for (final entry in const [
                   ('open', '未回收'),
@@ -1630,14 +1674,15 @@ class _ForeshadowListPaneState extends ConsumerState<_ForeshadowListPane> {
                         final fs = list[i];
                         return Card(
                           child: ListTile(
-                            title: Row(
+                            title: Wrap(
+                              spacing: 8,
+                              runSpacing: 4,
+                              crossAxisAlignment: WrapCrossAlignment.center,
                               children: [
-                                Expanded(
-                                  child: Text(
-                                    fs.title,
-                                    style: const TextStyle(
-                                      fontWeight: FontWeight.w600,
-                                    ),
+                                Text(
+                                  fs.title,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w600,
                                   ),
                                 ),
                                 if (fs.suggestedResolved && fs.status == 'open')

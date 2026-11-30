@@ -485,6 +485,7 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
       }
       _progress.finish();
       await _disableWakelockSafely();
+      _scrollToBottom();
 
       if (outcome.nextStep == CreationNextStep.requestStructure) {
         await _runCreationStream(CreationStreamKind.structure);
@@ -719,6 +720,7 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
                 _pendingPatch = extracted.patch;
                 _pendingPatchLines = extracted.patch!.describe(latestBundle);
               });
+              _scrollToBottom();
             }
           }
         } else {
@@ -832,12 +834,19 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
     final db = ref.watch(appDatabaseProvider);
     final activeProvider = _sessionProvider ?? ref.watch(defaultProviderProvider);
     final cs = Theme.of(context).colorScheme;
+    final media = MediaQuery.of(context);
+    final compactWidth = media.size.width < 460;
+    final compactHeight =
+        media.size.height < 700 || media.viewInsets.bottom > 0;
 
     return Column(
       children: [
         // 顶栏（清晰模型胶囊 + 清空对话）
         Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          padding: EdgeInsets.symmetric(
+            horizontal: compactWidth ? 10 : 12,
+            vertical: 6,
+          ),
           decoration: BoxDecoration(
             color: cs.surface,
             border: Border(
@@ -853,12 +862,16 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
                 size: 18,
                 color: cs.primary,
               ),
-              const SizedBox(width: 8),
+              const SizedBox(width: 6),
               Text(
-                _isCreation ? '立项共创助手' : '写作助手',
+                _isCreation
+                    ? (compactWidth ? '立项助手' : '立项共创助手')
+                    : '写作助手',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
                 style: const TextStyle(fontWeight: FontWeight.w600),
               ),
-              const SizedBox(width: 8),
+              const SizedBox(width: 6),
               Expanded(
                 child: Align(
                   alignment: Alignment.centerRight,
@@ -869,8 +882,13 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
                       children: [
                         ActionChip(
                           avatar: const Icon(Icons.memory_rounded, size: 15),
+                          padding: compactWidth
+                              ? const EdgeInsets.symmetric(horizontal: 4)
+                              : null,
                           label: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 120),
+                            constraints: BoxConstraints(
+                              maxWidth: compactWidth ? 88 : 120,
+                            ),
                             child: Text(
                               activeProvider?.modelName ?? '未配模型',
                               maxLines: 1,
@@ -904,6 +922,9 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
               if (!_isCreation)
                 IconButton(
                   tooltip: '清空对话记录',
+                  visualDensity: compactWidth
+                      ? VisualDensity.compact
+                      : VisualDensity.standard,
                   icon: const Icon(Icons.delete_sweep_outlined, size: 20),
                   onPressed: () async {
                     final ok = await showZmConfirmDialog(
@@ -923,21 +944,126 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
         if (_isCreation && _engine != null)
           CreationStageBar(phase: _engine!.state.phase),
 
-        // 聊天消息流
+        // 聊天消息流 + 提案/蓝图/变更交互卡（同区滚动，避免小屏/弹窗键盘挤没底部输入框）
         Expanded(
           child: StreamBuilder<List<ChatMessage>>(
             stream: db.watchChatMessages(thread.id),
             builder: (context, snap) {
               final msgs = snap.data ?? const [];
+              final footerCards = <Widget>[
+                if (_isCreation && _engine != null) ...[
+                  if (_engine!.state.phase == CreationPhase.proposing &&
+                      _engine!.state.proposal != null)
+                    StructureProposalCard(
+                      proposal: _engine!.state.proposal!,
+                      busy: _streaming,
+                      onConfirm: () =>
+                          _runCreationStream(CreationStreamKind.foundation),
+                    ),
+                  if ((_engine!.state.phase == CreationPhase.blueprintReady ||
+                          _engine!.state.phase == CreationPhase.outlining) &&
+                      _engine!.state.blueprint != null)
+                    BlueprintActionPanel(
+                      state: _engine!.state,
+                      progress: _engine!.outlineProgress,
+                      busy: _streaming,
+                      onGenerateVolumeBatch: () =>
+                          _runCreationStream(CreationStreamKind.volumeBatch),
+                      onGenerateChapterBatch: () =>
+                          _runCreationStream(CreationStreamKind.chapterBatch),
+                      onGenerateChapterNames: (volIdx) => _runCreationStream(
+                        CreationStreamKind.chapterNames,
+                        chapterNameVolIdx: volIdx,
+                      ),
+                      onToggleAutoContinue: (v) {
+                        setState(() => _engine!.state.autoContinue = v);
+                        _persistCreationState();
+                      },
+                      onChaptersPerBatchChanged: (n) {
+                        setState(() => _engine!.state.chaptersPerBatch = n);
+                        _persistCreationState();
+                      },
+                      onEditBlueprint: () async {
+                        await showBlueprintEditorDialog(
+                          context,
+                          blueprint: _engine!.state.blueprint!,
+                          onChanged: () {
+                            setState(() {});
+                            _persistCreationState();
+                          },
+                        );
+                      },
+                      onConfirmPersist: _confirmAndPersistBlueprint,
+                    ),
+                ],
+                if (!_isCreation && _pendingPatch != null)
+                  Card(
+                    margin: const EdgeInsets.symmetric(vertical: 6),
+                    color: cs.primaryContainer.withValues(alpha: 0.35),
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(Icons.edit_note_rounded, color: cs.primary),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  _pendingPatch!.summary ?? '写作助手提议修改以下设定',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 6),
+                          for (final line in _pendingPatchLines)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 2),
+                              child: Text(
+                                '• $line',
+                                style: const TextStyle(fontSize: 12.5),
+                              ),
+                            ),
+                          const SizedBox(height: 8),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.end,
+                            children: [
+                              TextButton(
+                                onPressed: () =>
+                                    setState(() => _pendingPatch = null),
+                                child: const Text('忽略'),
+                              ),
+                              const SizedBox(width: 8),
+                              FilledButton(
+                                onPressed: _applyPatch,
+                                child: const Text('确认应用'),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ];
+              final hasLiveBubble = _streamingBuffer.isNotEmpty;
+              final baseCount = msgs.length + (hasLiveBubble ? 1 : 0);
+
               return Center(
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 820),
                   child: ListView.builder(
                     controller: _scrollCtrl,
-                    padding: const EdgeInsets.all(14),
-                    itemCount: msgs.length + (_streamingBuffer.isNotEmpty ? 1 : 0),
+                    padding: EdgeInsets.all(compactWidth ? 10 : 14),
+                    itemCount: baseCount + footerCards.length,
                     itemBuilder: (_, idx) {
-                      if (idx == msgs.length) {
+                      if (idx >= baseCount) {
+                        return footerCards[idx - baseCount];
+                      }
+                      if (hasLiveBubble && idx == msgs.length) {
                         return _Bubble(
                           isUser: false,
                           text: _streamingBuffer,
@@ -962,104 +1088,9 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
           ),
         ),
 
-        // 立项交互卡片区
-        if (_isCreation && _engine != null) ...[
-          if (_engine!.state.phase == CreationPhase.proposing &&
-              _engine!.state.proposal != null)
-            StructureProposalCard(
-              proposal: _engine!.state.proposal!,
-              busy: _streaming,
-              onConfirm: () =>
-                  _runCreationStream(CreationStreamKind.foundation),
-            ),
-          if ((_engine!.state.phase == CreationPhase.blueprintReady ||
-                  _engine!.state.phase == CreationPhase.outlining) &&
-              _engine!.state.blueprint != null)
-            BlueprintActionPanel(
-              state: _engine!.state,
-              progress: _engine!.outlineProgress,
-              busy: _streaming,
-              onGenerateVolumeBatch: () =>
-                  _runCreationStream(CreationStreamKind.volumeBatch),
-              onGenerateChapterBatch: () =>
-                  _runCreationStream(CreationStreamKind.chapterBatch),
-              onGenerateChapterNames: (volIdx) => _runCreationStream(
-                CreationStreamKind.chapterNames,
-                chapterNameVolIdx: volIdx,
-              ),
-              onToggleAutoContinue: (v) {
-                setState(() => _engine!.state.autoContinue = v);
-                _persistCreationState();
-              },
-              onChaptersPerBatchChanged: (n) {
-                setState(() => _engine!.state.chaptersPerBatch = n);
-                _persistCreationState();
-              },
-              onEditBlueprint: () async {
-                await showBlueprintEditorDialog(
-                  context,
-                  blueprint: _engine!.state.blueprint!,
-                  onChanged: () {
-                    setState(() {});
-                    _persistCreationState();
-                  },
-                );
-              },
-              onConfirmPersist: _confirmAndPersistBlueprint,
-            ),
-        ],
-
-        // 写作助手 zm-patch 提案确认卡
-        if (!_isCreation && _pendingPatch != null)
-          Card(
-            margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            color: cs.primaryContainer.withValues(alpha: 0.35),
-            child: Padding(
-              padding: const EdgeInsets.all(12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Icon(Icons.edit_note_rounded, color: cs.primary),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          _pendingPatch!.summary ?? '写作助手提议修改以下设定',
-                          style: const TextStyle(fontWeight: FontWeight.w600),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  for (final line in _pendingPatchLines)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 2),
-                      child: Text('• $line', style: const TextStyle(fontSize: 12.5)),
-                    ),
-                  const SizedBox(height: 8),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    children: [
-                      TextButton(
-                        onPressed: () => setState(() => _pendingPatch = null),
-                        child: const Text('忽略'),
-                      ),
-                      const SizedBox(width: 8),
-                      FilledButton(
-                        onPressed: _applyPatch,
-                        child: const Text('确认应用'),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ),
-
         if (_streaming || _error != null)
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
             child: Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 820),
@@ -1084,7 +1115,7 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
                         padding: const EdgeInsets.only(top: 6),
                         child: ThinkingProcessCard(
                           tracker: _progress,
-                          maxExpandedHeight: 150,
+                          maxExpandedHeight: compactHeight ? 84 : 150,
                         ),
                       ),
                   ],
@@ -1095,7 +1126,12 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
 
         // 底部输入胶囊（写作助手仅在此保留唯一的只读/读写权限胶囊，杜绝重复开关）
         Container(
-          padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+          padding: EdgeInsets.fromLTRB(
+            compactWidth ? 10 : 12,
+            6,
+            compactWidth ? 10 : 12,
+            compactHeight ? 8 : 12,
+          ),
           decoration: BoxDecoration(
             color: cs.surface,
             border: Border(

@@ -26,45 +26,59 @@ class _BookSettingsViewState extends ConsumerState<BookSettingsView> {
 
   @override
   Widget build(BuildContext context) {
+    final compact = MediaQuery.sizeOf(context).width < 480;
+    final segBtn = SegmentedButton<int>(
+      showSelectedIcon: false,
+      style: compact
+          ? const ButtonStyle(
+              visualDensity: VisualDensity.compact,
+              padding: WidgetStatePropertyAll(
+                EdgeInsets.symmetric(horizontal: 4),
+              ),
+              textStyle: WidgetStatePropertyAll(TextStyle(fontSize: 12.5)),
+            )
+          : null,
+      segments: [
+        ButtonSegment(
+          value: 0,
+          label: const Text('作品信息', maxLines: 1),
+          icon: compact ? null : const Icon(Icons.tune_rounded, size: 16),
+        ),
+        ButtonSegment(
+          value: 1,
+          label: const Text('角色卡', maxLines: 1),
+          icon: compact ? null : const Icon(Icons.people_outline, size: 16),
+        ),
+        ButtonSegment(
+          value: 2,
+          label: const Text('关系图谱', maxLines: 1),
+          icon: compact ? null : const Icon(Icons.hub_outlined, size: 16),
+        ),
+        ButtonSegment(
+          value: 3,
+          label: const Text('世界观', maxLines: 1),
+          icon: compact ? null : const Icon(Icons.public_outlined, size: 16),
+        ),
+      ],
+      selected: {_tab},
+      onSelectionChanged: (s) => setState(() => _tab = s.first),
+    );
+
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(
-            AppTokens.s4,
+          padding: EdgeInsets.fromLTRB(
+            compact ? 12 : AppTokens.s4,
             AppTokens.s3,
-            AppTokens.s4,
+            compact ? 12 : AppTokens.s4,
             AppTokens.s2,
           ),
-          child: SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: SegmentedButton<int>(
-              showSelectedIcon: false,
-              segments: const [
-                ButtonSegment(
-                  value: 0,
-                  label: Text('作品信息'),
-                  icon: Icon(Icons.tune_rounded, size: 16),
+          child: compact
+              ? SizedBox(width: double.infinity, child: segBtn)
+              : SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: segBtn,
                 ),
-                ButtonSegment(
-                  value: 1,
-                  label: Text('角色卡'),
-                  icon: Icon(Icons.people_outline, size: 16),
-                ),
-                ButtonSegment(
-                  value: 2,
-                  label: Text('关系图谱'),
-                  icon: Icon(Icons.hub_outlined, size: 16),
-                ),
-                ButtonSegment(
-                  value: 3,
-                  label: Text('世界观'),
-                  icon: Icon(Icons.public_outlined, size: 16),
-                ),
-              ],
-              selected: {_tab},
-              onSelectionChanged: (s) => setState(() => _tab = s.first),
-            ),
-          ),
         ),
         Expanded(
           child: switch (_tab) {
@@ -309,22 +323,51 @@ class _BasicMetaPaneState extends ConsumerState<_BasicMetaPane> {
                                             ),
                                       ),
                                       const SizedBox(height: 8),
-                                      SegmentedButton<R18StylePreset>(
-                                        showSelectedIcon: false,
-                                        segments: [
-                                          for (final p in R18StylePreset.values)
-                                            ButtonSegment(
-                                              value: p,
-                                              label: Text(p.label),
-                                            ),
-                                        ],
-                                        selected: {directorCfg.r18StylePreset},
-                                        onSelectionChanged: (s) =>
-                                            directorNotifier.update(
-                                              (c) => c.copyWith(
-                                                r18StylePreset: s.first,
+                                      SizedBox(
+                                        width: double.infinity,
+                                        child: SegmentedButton<R18StylePreset>(
+                                          showSelectedIcon: false,
+                                          style:
+                                              MediaQuery.sizeOf(context).width <
+                                                  480
+                                              ? const ButtonStyle(
+                                                  visualDensity:
+                                                      VisualDensity.compact,
+                                                  padding:
+                                                      WidgetStatePropertyAll(
+                                                        EdgeInsets.symmetric(
+                                                          horizontal: 4,
+                                                        ),
+                                                      ),
+                                                  textStyle:
+                                                      WidgetStatePropertyAll(
+                                                        TextStyle(fontSize: 12),
+                                                      ),
+                                                )
+                                              : null,
+                                          segments: [
+                                            for (final p
+                                                in R18StylePreset.values)
+                                              ButtonSegment(
+                                                value: p,
+                                                label: Text(
+                                                  p.label,
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                ),
                                               ),
-                                            ),
+                                          ],
+                                          selected: {
+                                            directorCfg.r18StylePreset,
+                                          },
+                                          onSelectionChanged: (s) =>
+                                              directorNotifier.update(
+                                                (c) => c.copyWith(
+                                                  r18StylePreset: s.first,
+                                                ),
+                                              ),
+                                        ),
                                       ),
                                       const SizedBox(height: 6),
                                       Text(
@@ -423,15 +466,36 @@ class _BasicMetaPaneState extends ConsumerState<_BasicMetaPane> {
                           style: Theme.of(context).textTheme.labelLarge,
                         ),
                         const SizedBox(height: 8),
-                        SegmentedButton<ProseCameraMode>(
-                          showSelectedIcon: false,
-                          segments: [
-                            for (final m in ProseCameraMode.values)
-                              ButtonSegment(value: m, label: Text(m.label)),
-                          ],
-                          selected: {directorCfg.cameraMode},
-                          onSelectionChanged: (s) => directorNotifier.update(
-                            (c) => c.copyWith(cameraMode: s.first),
+                        SizedBox(
+                          width: double.infinity,
+                          child: SegmentedButton<ProseCameraMode>(
+                            showSelectedIcon: false,
+                            style: MediaQuery.sizeOf(context).width < 480
+                                ? const ButtonStyle(
+                                    visualDensity: VisualDensity.compact,
+                                    padding: WidgetStatePropertyAll(
+                                      EdgeInsets.symmetric(horizontal: 4),
+                                    ),
+                                    textStyle: WidgetStatePropertyAll(
+                                      TextStyle(fontSize: 12),
+                                    ),
+                                  )
+                                : null,
+                            segments: [
+                              for (final m in ProseCameraMode.values)
+                                ButtonSegment(
+                                  value: m,
+                                  label: Text(
+                                    m.label,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                            ],
+                            selected: {directorCfg.cameraMode},
+                            onSelectionChanged: (s) => directorNotifier.update(
+                              (c) => c.copyWith(cameraMode: s.first),
+                            ),
                           ),
                         ),
                         const SizedBox(height: 6),
@@ -605,24 +669,54 @@ class _CharacterListPane extends ConsumerWidget {
                   final aliases = decodeStringList(c.aliasesJson);
                   return Card(
                     child: ListTile(
-                      title: Row(
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 4,
+                      ),
+                      title: Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
                           Text(
                             c.name,
                             style: const TextStyle(fontWeight: FontWeight.w600),
                           ),
-                          if (aliases.isNotEmpty) ...[
-                            const SizedBox(width: 6),
-                            Text(
-                              '(${aliases.join('/')})',
-                              style: Theme.of(context).textTheme.bodySmall,
-                            ),
-                          ],
-                          const Spacer(),
                           if (c.isSceneRelevant)
-                            const Chip(
-                              label: Text('近期活跃', style: TextStyle(fontSize: 11)),
-                              visualDensity: VisualDensity.compact,
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .primaryContainer
+                                    .withValues(alpha: 0.65),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Text(
+                                '近期活跃',
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: Theme.of(
+                                    context,
+                                  ).colorScheme.onPrimaryContainer,
+                                ),
+                              ),
+                            ),
+                          if (aliases.isNotEmpty)
+                            Text(
+                              '(${aliases.join(' / ')})',
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.bodySmall
+                                  ?.copyWith(
+                                    color: Theme.of(
+                                      context,
+                                    ).colorScheme.onSurfaceVariant,
+                                  ),
                             ),
                         ],
                       ),
@@ -639,6 +733,8 @@ class _CharacterListPane extends ConsumerWidget {
                         overflow: TextOverflow.ellipsis,
                       ),
                       trailing: IconButton(
+                        tooltip: '删除角色',
+                        visualDensity: VisualDensity.compact,
                         icon: Icon(
                           Icons.delete_outline,
                           color: Theme.of(context).colorScheme.error,
@@ -781,6 +877,8 @@ class _WorldListPaneState extends ConsumerState<_WorldListPane> {
                                 Expanded(
                                   child: Text(
                                     w.name,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(
                                       fontWeight: FontWeight.w600,
                                     ),

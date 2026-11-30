@@ -21,8 +21,12 @@ class CreationStageBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final curIdx = _steps.indexWhere((s) => s.$1 == phase);
+    final compact = MediaQuery.sizeOf(context).width < 400;
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 8 : 12,
+        vertical: compact ? 6 : 8,
+      ),
       decoration: BoxDecoration(
         color: cs.surface,
         border: Border(
@@ -42,7 +46,10 @@ class CreationStageBar extends StatelessWidget {
                 ),
               ),
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              padding: EdgeInsets.symmetric(
+                horizontal: compact ? 6 : 8,
+                vertical: compact ? 2 : 3,
+              ),
               decoration: BoxDecoration(
                 color: i == curIdx
                     ? cs.primary
@@ -54,7 +61,7 @@ class CreationStageBar extends StatelessWidget {
               child: Text(
                 '${i + 1}.${_steps[i].$2}',
                 style: TextStyle(
-                  fontSize: 11,
+                  fontSize: compact ? 10.5 : 11,
                   fontWeight: FontWeight.w600,
                   color: i == curIdx
                       ? cs.onPrimary
@@ -87,23 +94,45 @@ class StructureProposalCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final compact = MediaQuery.sizeOf(context).width < 420;
+    final shortHeight = MediaQuery.sizeOf(context).height < 700;
     return Card(
-      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      margin: const EdgeInsets.symmetric(vertical: 6),
       child: Padding(
         padding: const EdgeInsets.all(AppTokens.s3),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                Icon(Icons.account_tree_outlined, size: 18, color: cs.primary),
-                const SizedBox(width: 6),
-                const Text(
-                  '卷章结构提案',
-                  style: TextStyle(fontWeight: FontWeight.w600),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.account_tree_outlined,
+                      size: 18,
+                      color: cs.primary,
+                    ),
+                    const SizedBox(width: 6),
+                    const Text(
+                      '卷章结构提案',
+                      style: TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                  ],
                 ),
-                const Spacer(),
                 FilledButton(
+                  style: compact
+                      ? const ButtonStyle(
+                          visualDensity: VisualDensity.compact,
+                          padding: WidgetStatePropertyAll(
+                            EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                          ),
+                        )
+                      : null,
                   onPressed: busy ? null : onConfirm,
                   child: const Text('确认结构，生成蓝图'),
                 ),
@@ -112,7 +141,9 @@ class StructureProposalCard extends StatelessWidget {
             if ((proposal.concept ?? '').isNotEmpty) ...[
               const SizedBox(height: 8),
               Container(
-                constraints: const BoxConstraints(maxHeight: 150),
+                constraints: BoxConstraints(
+                  maxHeight: shortHeight ? 120 : 150,
+                ),
                 padding: const EdgeInsets.all(10),
                 decoration: BoxDecoration(
                   color: cs.surfaceContainerHighest.withValues(alpha: 0.45),
@@ -190,7 +221,7 @@ class BlueprintActionPanel extends StatelessWidget {
     );
 
     return Card(
-      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      margin: const EdgeInsets.symmetric(vertical: 6),
       child: Padding(
         padding: const EdgeInsets.all(AppTokens.s3),
         child: Column(
@@ -209,6 +240,9 @@ class BlueprintActionPanel extends StatelessWidget {
                   ),
                 ),
                 TextButton.icon(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
                   onPressed: onEditBlueprint,
                   icon: const Icon(Icons.edit_outlined, size: 16),
                   label: const Text('查看/编辑蓝图'),
