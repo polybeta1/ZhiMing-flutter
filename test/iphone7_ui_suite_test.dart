@@ -550,7 +550,7 @@ void main() {
           await tester.tap(find.text('故事时间线'));
           await flushAsyncAndPump(tester, rounds: 3);
 
-          // 2) ChapterEditorWidget + 260pt keyboard
+          // 2) ChapterEditorWidget + 260pt keyboard + protection toolbar & deletion recovery banner
           await tester.pumpWidget(
             wrapIPhone7(
               db: db,
@@ -564,6 +564,9 @@ void main() {
           );
           await flushAsyncAndPump(tester, rounds: 4);
           expect(find.text('AI 续写'), findsOneWidget);
+          expect(find.byTooltip('撤销上一步 (Ctrl+Z)'), findsOneWidget);
+          expect(find.byTooltip('恢复下一步 (Ctrl+Y)'), findsOneWidget);
+          expect(find.byTooltip('锁定防误改'), findsOneWidget);
 
           // 3) StyleLibraryPage & LibraryPage
           await tester.pumpWidget(
@@ -687,6 +690,88 @@ void main() {
           await flushAsyncAndPump(tester, rounds: 4);
           final kbInput = tester.getRect(find.byType(TextField));
           expect(kbInput.bottom, lessThanOrEqualTo(iPhone7Height - 260));
+        });
+
+        expect(errors, isEmpty);
+        await drainAndCloseDb(tester, db);
+      },
+    );
+
+    testWidgets(
+      'ChapterEditorWidget undo/redo, deletion-guard banner & locked state fit 375x667 without overflow',
+      (tester) async {
+        configureIPhone7(tester);
+        final db = AppDatabase(NativeDatabase.memory());
+        final blobs = _MemoryBlobStore();
+        final vault = InMemoryApiKeyVault();
+        final now = DateTime(2026, 12, 2, 21, 0);
+        final longContent = List.generate(30, (i) => '第$i段旧章正文在灯火下平静铺陈。').join();
+
+        await tester.runAsync(() async {
+          await db.upsertNovel(
+            NovelsCompanion.insert(
+              id: 'n-prot',
+              title: '《章节保护小屏适配测试》',
+              createdAt: now,
+              updatedAt: now,
+            ),
+          );
+          await db.upsertVolume(
+            VolumesCompanion.insert(
+              id: 'v1',
+              novelId: 'n-prot',
+              name: '第一卷',
+              sortOrder: 1,
+            ),
+          );
+          await db.upsertChapter(
+            ChaptersCompanion.insert(
+              id: 'ch-prot',
+              volumeId: 'v1',
+              title: '第1章 防误删小屏测试',
+              content: Value(longContent),
+              sortOrder: 1,
+              wordCount: Value(longContent.length),
+              updatedAt: now,
+            ),
+          );
+        });
+
+        final errors = await captureLayoutErrors(() async {
+          await tester.pumpWidget(
+            wrapIPhone7(
+              db: db,
+              blobs: blobs,
+              vault: vault,
+              home: const Scaffold(
+                body: ChapterEditorWidget(
+                  novelId: 'n-prot',
+                  chapterId: 'ch-prot',
+                ),
+              ),
+            ),
+          );
+          await flushAsyncAndPump(tester, rounds: 4);
+
+          final editorField = find.byWidgetPredicate(
+            (w) => w is TextField && w.expands == true,
+          );
+          await tester.enterText(editorField, '误删残余');
+          await flushAsyncAndPump(tester, rounds: 3);
+          expect(find.text('一键撤回'), findsOneWidget);
+          final btnRect = tester.getRect(find.text('一键撤回'));
+          expect(btnRect.right, lessThanOrEqualTo(iPhone7Width));
+
+          await tester.tap(find.text('一键撤回'));
+          await tester.pump();
+          expect(
+            tester.widget<TextField>(editorField).controller!.text,
+            longContent,
+          );
+
+          await tester.tap(find.byTooltip('锁定防误改'));
+          await flushAsyncAndPump(tester, rounds: 3);
+          expect(find.text('已锁定'), findsOneWidget);
         });
 
         expect(errors, isEmpty);

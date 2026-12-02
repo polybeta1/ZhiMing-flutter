@@ -31,6 +31,7 @@ import '../../domain/models/novel_domain.dart';
 import '../../domain/writing/chapter_ledger.dart';
 import '../../domain/writing/context_builder.dart';
 import '../../domain/writing/draft_candidates.dart';
+import '../../domain/writing/editor_history.dart';
 import '../../domain/writing/fact_review_service.dart';
 import '../../domain/writing/prose_checker.dart';
 import '../../domain/writing/writing_director_composer.dart';
@@ -147,6 +148,16 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
   int _chapterLoadGeneration = 0;
   Future<void> _saveQueue = Future<void>.value();
 
+  // 正文保护：类 Word 撤销/重做历史栈 + 误删自动快照 + 章节锁定
+  final _history = EditorHistoryStack();
+  bool _suppressHistoryRecord = false;
+  bool _userLocked = false;
+  bool _sessionBackupTaken = false;
+  String? _lastAutoGuardSavedText;
+  ({int deletedChars, String previousText})? _deletionWarning;
+
+  bool get _isReadOnly => (_chapter?.isOriginal ?? false) || _userLocked;
+
   // 编辑器快捷工具
   bool _showFindBar = false;
   ProviderRecord? _sessionProvider;
@@ -243,12 +254,37 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
       return;
     }
     _chapter = ch;
+    _suppressHistoryRecord = true;
     _textCtrl.text = ch?.content ?? '';
+    _history.reset(_textCtrl.value);
+    _suppressHistoryRecord = false;
     _dirty = false;
+    _sessionBackupTaken = false;
+    _lastAutoGuardSavedText = null;
+    _deletionWarning = null;
+    _userLocked = false;
     setState(() => _loading = false);
     if (ch != null) {
       unawaited(_refreshArchivedBranchCount(ch.id, generation));
+      if (!ch.isOriginal) {
+        unawaited(_refreshChapterLock(ch.id, generation));
+      }
     }
+  }
+
+  Future<void> _refreshChapterLock(
+    String chapterId,
+    int expectedGeneration,
+  ) async {
+    try {
+      final locked = await ChapterLockStore.isLocked(chapterId);
+      if (!mounted ||
+          expectedGeneration != _chapterLoadGeneration ||
+          _chapter?.id != chapterId) {
+        return;
+      }
+      setState(() => _userLocked = locked);
+    } catch (_) {}
   }
 
   Future<void> _refreshArchivedBranchCount(
@@ -282,13 +318,153 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
   }
 
   void _onTextOrSelectionChanged() {
-    if (_chapter == null || _chapter!.isOriginal) return;
-    if (_textCtrl.text != _chapter!.content) {
+    if (_chapter == null || _isReadOnly) return;
+    if (_suppressHistoryRecord) {
+      setState(() {});
+      return;
+    }
+
+    final prevText = _history.currentText ?? _chapter!.content;
+    final nextText = _textCtrl.text;
+
+    if (prevText != nextText) {
+      // 1) 每次打开章节后首次实质改动，对 >=100 字旧正文自动留一版安全起点快照
+      if (!_sessionBackupTaken && prevText.length >= 100) {
+        _sessionBackupTaken = true;
+        unawaited(
+          _takeSafetySnapshotSafely(_chapter!.id, prevText, 'auto_session'),
+        );
+      }
+
+      // 2) 检测大幅删除风险：强制入撤销栈 + 自动写防误删快照 + 弹出轻量一键撤回条
+      if (DeletionGuardAnalyzer.isLargeDeletion(
+        previousText: prevText,
+        nextText: nextText,
+      )) {
+        _history.record(
+          _textCtrl.value,
+          forceCheckpoint: true,
+          label: '大幅删除',
+        );
+        if (_lastAutoGuardSavedText != prevText) {
+          _lastAutoGuardSavedText = prevText;
+          unawaited(
+            _takeSafetySnapshotSafely(
+              _chapter!.id,
+              prevText,
+              'auto_delete_guard',
+            ),
+          );
+        }
+        _deletionWarning = (
+          deletedChars: prevText.length - nextText.length,
+          previousText: prevText,
+        );
+      } else {
+        _history.record(_textCtrl.value);
+      }
+    } else {
+      _history.record(_textCtrl.value);
+    }
+
+    if (nextText != _chapter!.content) {
       _dirty = true;
       _debounce?.cancel();
       _debounce = Timer(const Duration(milliseconds: 1200), _saveNow);
     }
     setState(() {});
+  }
+
+  Future<void> _takeSafetySnapshotSafely(
+    String chapterId,
+    String content,
+    String triggerType,
+  ) async {
+    try {
+      await _repo.takeSnapshot(
+        chapterId: chapterId,
+        content: content,
+        triggerType: triggerType,
+      );
+    } catch (_) {}
+  }
+
+  void _applyProgrammaticText(
+    String newText, {
+    TextSelection? selection,
+    String? label,
+    bool clearDeletionWarning = true,
+  }) {
+    final len = newText.length;
+    final sel = selection == null
+        ? TextSelection.collapsed(offset: len)
+        : TextSelection(
+            baseOffset: selection.baseOffset.clamp(0, len),
+            extentOffset: selection.extentOffset.clamp(0, len),
+          );
+    _suppressHistoryRecord = true;
+    _textCtrl.value = TextEditingValue(text: newText, selection: sel);
+    _history.record(_textCtrl.value, forceCheckpoint: true, label: label);
+    _suppressHistoryRecord = false;
+    if (clearDeletionWarning) _deletionWarning = null;
+    if (_chapter != null && newText != _chapter!.content) {
+      _dirty = true;
+    }
+    if (mounted) setState(() {});
+  }
+
+  void _performUndo() {
+    if (_isReadOnly || !_history.canUndo) return;
+    final val = _history.undo();
+    if (val == null) return;
+    _suppressHistoryRecord = true;
+    _textCtrl.value = val;
+    _suppressHistoryRecord = false;
+    _deletionWarning = null;
+    if (_chapter != null && val.text != _chapter!.content) {
+      _dirty = true;
+      _debounce?.cancel();
+      _debounce = Timer(const Duration(milliseconds: 1200), _saveNow);
+    } else {
+      _dirty = false;
+      _debounce?.cancel();
+    }
+    setState(() {});
+  }
+
+  void _performRedo() {
+    if (_isReadOnly || !_history.canRedo) return;
+    final val = _history.redo();
+    if (val == null) return;
+    _suppressHistoryRecord = true;
+    _textCtrl.value = val;
+    _suppressHistoryRecord = false;
+    _deletionWarning = null;
+    if (_chapter != null && val.text != _chapter!.content) {
+      _dirty = true;
+      _debounce?.cancel();
+      _debounce = Timer(const Duration(milliseconds: 1200), _saveNow);
+    } else {
+      _dirty = false;
+      _debounce?.cancel();
+    }
+    setState(() {});
+  }
+
+  Future<void> _toggleChapterLock() async {
+    final ch = _chapter;
+    if (ch == null || ch.isOriginal) return;
+    final next = !_userLocked;
+    if (next && _dirty) {
+      await _saveNow();
+    }
+    await ChapterLockStore.setLocked(ch.id, next);
+    if (!mounted) return;
+    setState(() => _userLocked = next);
+    showZmSnackBar(
+      context,
+      next ? '已锁定本章，防止误触删改' : '已解锁本章，可继续编辑',
+    );
   }
 
   Future<void> _flushSaveOnDispose() async {
@@ -370,6 +546,7 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
   // ---- 撰写 / 续写 ----
 
   Future<void> _openContinueDialog() async {
+    if (_isReadOnly) return;
     final provider = _activeProvider;
     if (provider == null) {
       showZmSnackBar(context, '请先在「设置 → 模型提供商」配置一个接口', isError: true);
@@ -672,6 +849,7 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
   // ---- 划词精修 / 改写 / 润色 / 扩写 / 去AI味 ----
 
   Future<void> _openRewriteDialog({String presetMode = '改写'}) async {
+    if (_isReadOnly) return;
     final provider = _activeProvider;
     if (provider == null) {
       showZmSnackBar(context, '请先在「设置 → 模型提供商」配置一个接口', isError: true);
@@ -1139,7 +1317,7 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
     int? candidateIndex,
     bool archiveOthers = true,
   }) async {
-    if (_candidates.isEmpty || _chapter == null) return;
+    if (_candidates.isEmpty || _chapter == null || _isReadOnly) return;
     final targetIdx = (candidateIndex ?? _activeCandidateIdx).clamp(
       0,
       _candidates.length - 1,
@@ -1201,7 +1379,7 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
             content: currentText,
             triggerType: 'ai_insert',
           );
-          _textCtrl.text = '$currentText\n$draftText';
+          _applyProgrammaticText('$currentText\n$draftText', label: 'AI 追加');
           await _saveNow();
           final archivedCount = await _archiveCandidates(othersToArchive);
           _resetDraft();
@@ -1227,7 +1405,7 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
         idx + selection.length,
         draftText,
       );
-      _textCtrl.text = updated;
+      _applyProgrammaticText(updated, label: 'AI 精修替换');
       await _saveNow();
       final archivedCount = await _archiveCandidates(othersToArchive);
       _resetDraft();
@@ -1248,7 +1426,7 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
       content: _textCtrl.text,
       triggerType: 'ai_insert',
     );
-    _textCtrl.text = '${_textCtrl.text}$draftText';
+    _applyProgrammaticText('${_textCtrl.text}$draftText', label: 'AI 续写采纳');
     await _saveNow();
     final archivedCount = await _archiveCandidates(othersToArchive);
     _resetDraft();
@@ -1514,7 +1692,7 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
             content: _textCtrl.text,
             triggerType: 'factReview',
           );
-          _textCtrl.text = fixedText;
+          _applyProgrammaticText(fixedText, label: '事实勘误');
           await _saveNow();
           if (mounted) {
             showZmSnackBar(context, '已建快照并应用事实勘误修改');
@@ -1548,8 +1726,7 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
           if (mounted) showZmSnackBar(context, '已保存手动快照');
         },
         onRestored: (restoredText) {
-          _textCtrl.text = restoredText;
-          setState(() {});
+          _applyProgrammaticText(restoredText, label: '回退快照');
           showZmSnackBar(context, '已回退（原正文已自动备份为新版本）');
         },
       ),
@@ -1675,13 +1852,36 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
 
   void _replaceAll() {
     final q = _searchCtrl.text;
-    if (q.isEmpty || _chapter?.isOriginal == true) return;
-    final count = RegExp(RegExp.escape(q)).allMatches(_textCtrl.text).length;
+    if (q.isEmpty || _isReadOnly || _chapter == null) return;
+    final prevText = _textCtrl.text;
+    final count = RegExp(RegExp.escape(q)).allMatches(prevText).length;
     if (count == 0) {
       showZmSnackBar(context, '未找到匹配内容');
       return;
     }
-    _textCtrl.text = _textCtrl.text.replaceAll(q, _replaceCtrl.text);
+    final nextText = prevText.replaceAll(q, _replaceCtrl.text);
+    final largeDel = DeletionGuardAnalyzer.isLargeDeletion(
+      previousText: prevText,
+      nextText: nextText,
+    );
+    if (largeDel) {
+      unawaited(
+        _takeSafetySnapshotSafely(_chapter!.id, prevText, 'auto_delete_guard'),
+      );
+    }
+    _applyProgrammaticText(
+      nextText,
+      label: '批量替换',
+      clearDeletionWarning: !largeDel,
+    );
+    if (largeDel) {
+      setState(() {
+        _deletionWarning = (
+          deletedChars: prevText.length - nextText.length,
+          previousText: prevText,
+        );
+      });
+    }
     _saveNow();
     showZmSnackBar(context, '已替换 $count 处');
   }
@@ -1703,7 +1903,7 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
     final paperBg =
         appearance.editorPaperTheme.background ?? cs.surfaceContainerLowest;
     final paperFg = appearance.editorPaperTheme.foreground ?? cs.onSurface;
-    final hasSelection = _selectedText.isNotEmpty && !ch.isOriginal;
+    final hasSelection = _selectedText.isNotEmpty && !_isReadOnly;
     final showDraft = _candidates.isNotEmpty;
 
     return CallbackShortcuts(
@@ -1712,17 +1912,42 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
             _saveNow(notify: true),
         const SingleActivator(LogicalKeyboardKey.keyF, control: true): () =>
             setState(() => _showFindBar = !_showFindBar),
+        const SingleActivator(LogicalKeyboardKey.keyZ, control: true):
+            _performUndo,
+        const SingleActivator(LogicalKeyboardKey.keyZ, meta: true):
+            _performUndo,
+        const SingleActivator(LogicalKeyboardKey.keyY, control: true):
+            _performRedo,
+        const SingleActivator(
+          LogicalKeyboardKey.keyZ,
+          control: true,
+          shift: true,
+        ): _performRedo,
+        const SingleActivator(
+          LogicalKeyboardKey.keyZ,
+          meta: true,
+          shift: true,
+        ): _performRedo,
         const SingleActivator(LogicalKeyboardKey.enter, control: true): () {
-          if (!ch.isOriginal && !_streaming) {
+          if (!_isReadOnly && !_streaming) {
             _openContinueDialog();
           }
         },
       },
-      child: Column(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final tightHeight =
+              constraints.hasBoundedHeight && constraints.maxHeight < 280;
+          final ultraTightHeight =
+              constraints.hasBoundedHeight && constraints.maxHeight < 220;
+          return Column(
         children: [
           // 1) 顶栏属性胶囊区
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            padding: EdgeInsets.symmetric(
+              horizontal: 12,
+              vertical: tightHeight ? 4 : 8,
+            ),
             decoration: BoxDecoration(
               color: cs.surface,
               border: Border(
@@ -1788,6 +2013,26 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
                               style: TextStyle(
                                 fontSize: 11,
                                 color: Colors.purple,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ] else if (_userLocked) ...[
+                          const SizedBox(width: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.amber.withValues(alpha: 0.18),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: const Text(
+                              '已锁定',
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: Colors.amber,
                                 fontWeight: FontWeight.w600,
                               ),
                             ),
@@ -1910,6 +2155,90 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
             ),
           ),
 
+          // 1.5) 快捷保护条（撤销 / 重做 / 防误改锁定，窄屏直达无需横向滚动；极矮横屏键盘弹出时自动折叠给正文留空间）
+          if (!ch.isOriginal && !ultraTightHeight)
+            Container(
+              height: 34,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              decoration: BoxDecoration(
+                color: cs.surfaceContainerLow,
+                border: Border(
+                  bottom: BorderSide(
+                    color: cs.outlineVariant.withValues(alpha: 0.25),
+                  ),
+                ),
+              ),
+              child: Row(
+                children: [
+                  IconButton(
+                    tooltip: '撤销上一步 (Ctrl+Z)',
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(
+                      minWidth: 32,
+                      minHeight: 30,
+                    ),
+                    icon: const Icon(Icons.undo_rounded, size: 18),
+                    onPressed: (!_isReadOnly && _history.canUndo)
+                        ? _performUndo
+                        : null,
+                  ),
+                  IconButton(
+                    tooltip: '恢复下一步 (Ctrl+Y)',
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(
+                      minWidth: 32,
+                      minHeight: 30,
+                    ),
+                    icon: const Icon(Icons.redo_rounded, size: 18),
+                    onPressed: (!_isReadOnly && _history.canRedo)
+                        ? _performRedo
+                        : null,
+                  ),
+                  const SizedBox(width: 4),
+                  Expanded(
+                    child: Text(
+                      _history.undoDepth > 0
+                          ? '可撤回 ${_history.undoDepth} 步'
+                          : '支持 Ctrl+Z 撤销',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                  Tooltip(
+                    message: _userLocked ? '解锁编辑' : '锁定防误改',
+                    child: TextButton.icon(
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        minimumSize: const Size(0, 28),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        foregroundColor: _userLocked
+                            ? Colors.amber
+                            : cs.onSurfaceVariant,
+                      ),
+                      onPressed: _toggleChapterLock,
+                      icon: Icon(
+                        _userLocked
+                            ? Icons.lock_rounded
+                            : Icons.lock_open_rounded,
+                        size: 15,
+                      ),
+                      label: Text(
+                        _userLocked ? '已锁定 · 解锁' : '锁定防误改',
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
           // 查找替换条
           if (_showFindBar)
             Container(
@@ -1938,12 +2267,63 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
                   ),
                   const SizedBox(width: 6),
                   FilledButton.tonal(
-                    onPressed: ch.isOriginal ? null : _replaceAll,
+                    onPressed: _isReadOnly ? null : _replaceAll,
                     child: const Text('全部替换'),
                   ),
                   IconButton(
                     icon: const Icon(Icons.close, size: 18),
                     onPressed: () => setState(() => _showFindBar = false),
+                  ),
+                ],
+              ),
+            ),
+
+          // 大幅删除防误删恢复条
+          if (_deletionWarning != null && !_isReadOnly)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              color: Colors.amber.withValues(alpha: 0.16),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.shield_outlined,
+                    size: 18,
+                    color: Colors.amber,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '检测到正文减少 ${_deletionWarning!.deletedChars} 字，已自动备份防误删快照',
+                      style: const TextStyle(fontSize: 12.5),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  FilledButton.tonal(
+                    style: const ButtonStyle(
+                      visualDensity: VisualDensity.compact,
+                      padding: WidgetStatePropertyAll(
+                        EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      ),
+                    ),
+                    onPressed: () {
+                      if (_history.canUndo) {
+                        _performUndo();
+                      } else {
+                        _applyProgrammaticText(
+                          _deletionWarning!.previousText,
+                          label: '防误删恢复',
+                        );
+                        _saveNow();
+                      }
+                    },
+                    child: const Text('一键撤回', style: TextStyle(fontSize: 12)),
+                  ),
+                  IconButton(
+                    tooltip: '忽略提示',
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.close, size: 16),
+                    onPressed: () => setState(() => _deletionWarning = null),
                   ),
                 ],
               ),
@@ -1958,7 +2338,7 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
                   constraints: const BoxConstraints(maxWidth: 820),
                   child: TextField(
                     controller: _textCtrl,
-                    readOnly: ch.isOriginal,
+                    readOnly: _isReadOnly,
                     maxLines: null,
                     expands: true,
                     textAlignVertical: TextAlignVertical.top,
@@ -2017,7 +2397,10 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
             _buildDraftCard(cs)
           else
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              padding: EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: tightHeight ? 4 : 8,
+              ),
               decoration: BoxDecoration(
                 color: cs.surface,
                 border: Border(
@@ -2026,21 +2409,27 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
                   ),
                 ),
               ),
-              child: ch.isOriginal
+              child: _isReadOnly
                   ? Row(
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
                         Icon(
                           Icons.lock_outline,
                           size: 16,
-                          color: cs.onSurfaceVariant,
+                          color: _userLocked
+                              ? Colors.amber
+                              : cs.onSurfaceVariant,
                         ),
                         const SizedBox(width: 6),
-                        Text(
-                          '原作章节仅供阅读与续写衔接锚定，请在后续新章中续写。',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: cs.onSurfaceVariant,
+                        Flexible(
+                          child: Text(
+                            ch.isOriginal
+                                ? '原作章节仅供阅读与续写衔接锚定，请在后续新章中续写。'
+                                : '本章已锁定只读（点右上角锁图标可随时解锁编辑）。',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: cs.onSurfaceVariant,
+                            ),
                           ),
                         ),
                       ],
@@ -2133,7 +2522,10 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
                                             content: _textCtrl.text,
                                             triggerType: 'styleEval',
                                           );
-                                      _textCtrl.text = newText;
+                                      _applyProgrammaticText(
+                                        newText,
+                                        label: '风格体检改写',
+                                      );
                                       await _saveNow();
                                       if (!mounted) return;
                                       showZmSnackBar(
@@ -2184,6 +2576,8 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
                     ),
             ),
         ],
+          );
+        },
       ),
     );
   }
@@ -2197,11 +2591,11 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
       context,
       chapterId: ch.id,
       chapterTitle: ch.title,
-      isOriginal: ch.isOriginal,
+      isOriginal: _isReadOnly,
       store: store,
       onChanged: () => unawaited(_refreshArchivedBranchCount(ch.id)),
       onAppend: (branch) async {
-        if (!mounted || _chapter == null || _chapter!.isOriginal) return;
+        if (!mounted || _chapter == null || _isReadOnly) return;
         await repo.takeSnapshot(
           chapterId: _chapter!.id,
           content: _textCtrl.text,
@@ -2211,14 +2605,17 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
             _textCtrl.text.isEmpty || _textCtrl.text.endsWith('\n')
             ? ''
             : '\n';
-        _textCtrl.text = '${_textCtrl.text}$sep${branch.content}';
+        _applyProgrammaticText(
+          '${_textCtrl.text}$sep${branch.content}',
+          label: '追加废稿分支',
+        );
         await _saveNow();
         if (mounted) {
           showZmSnackBar(context, '已保存快照并追加分支「${branch.label}」到正文');
         }
       },
       onReplaceWithDiff: (branch) async {
-        if (!mounted || _chapter == null || _chapter!.isOriginal) return;
+        if (!mounted || _chapter == null || _isReadOnly) return;
         final currentText = _textCtrl.text;
         final sel = branch.selection;
         final selIdx = (sel != null && sel.isNotEmpty)
@@ -2239,13 +2636,16 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
           content: currentText,
           triggerType: 'ai_insert',
         );
-        _textCtrl.text = selIdx != -1
-            ? currentText.replaceRange(
-                selIdx,
-                selIdx + sel!.length,
-                branch.content,
-              )
-            : branch.content;
+        _applyProgrammaticText(
+          selIdx != -1
+              ? currentText.replaceRange(
+                  selIdx,
+                  selIdx + sel!.length,
+                  branch.content,
+                )
+              : branch.content,
+          label: '应用废稿分支',
+        );
         await _saveNow();
         if (mounted) {
           showZmSnackBar(context, '已保存快照并应用分支「${branch.label}」');
@@ -2734,6 +3134,8 @@ class _SnapshotHistorySheet extends ConsumerWidget {
     'manual_save' => '手动快照',
     'ai_insert' => 'AI 采纳前自动备份',
     'restore' => '回退前自动备份',
+    'auto_delete_guard' => '防误删保护',
+    'auto_session' => '编辑前自动备份',
     'styleEval' => '风格体检改写前备份',
     'factReview' => '事实审稿勘误前备份',
     _ => type,
