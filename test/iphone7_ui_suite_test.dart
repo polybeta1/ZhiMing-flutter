@@ -516,7 +516,8 @@ void main() {
         });
 
         final errors = await captureLayoutErrors(() async {
-          // 1) OutlineAndForeshadowView across all 3 tabs
+          // 1) OutlineAndForeshadowView across all 3 tabs + AI 规划新卷 button
+          var planTapped = 0;
           await tester.pumpWidget(
             wrapIPhone7(
               db: db,
@@ -524,11 +525,19 @@ void main() {
               vault: vault,
               home: Scaffold(
                 appBar: AppBar(title: const Text('大纲测试')),
-                body: const OutlineAndForeshadowView(novelId: 'n-out'),
+                body: OutlineAndForeshadowView(
+                  novelId: 'n-out',
+                  onPlanNewVolume: () => planTapped++,
+                ),
               ),
             ),
           );
           await flushAsyncAndPump(tester, rounds: 4);
+
+          expect(find.text('AI 规划新卷'), findsOneWidget);
+          await tester.tap(find.text('AI 规划新卷'));
+          await tester.pump();
+          expect(planTapped, 1);
 
           for (final label in const ['卷章大纲', '伏笔台账', '故事时间线']) {
             final rect = tester.getRect(find.text(label));
@@ -578,6 +587,106 @@ void main() {
           );
           await flushAsyncAndPump(tester, rounds: 4);
           expect(find.textContaining('超长作品名验证'), findsOneWidget);
+        });
+
+        expect(errors, isEmpty);
+        await drainAndCloseDb(tester, db);
+      },
+    );
+
+    testWidgets(
+      'AssistantChatView writing quick-actions & on-demand arc_expansion flow fit 375x667 without overflow',
+      (tester) async {
+        configureIPhone7(tester);
+        final db = AppDatabase(NativeDatabase.memory());
+        final blobs = _MemoryBlobStore();
+        final vault = InMemoryApiKeyVault();
+        final now = DateTime(2026, 12, 1, 22, 0);
+
+        await tester.runAsync(() async {
+          await db.upsertNovel(
+            NovelsCompanion.insert(
+              id: 'n-exp',
+              title: '《长篇续写作品测试新卷共创与快捷引用栏》',
+              synopsis: const Value('都市幻想续写'),
+              createdAt: now,
+              updatedAt: now,
+            ),
+          );
+          await db.upsertVolume(
+            VolumesCompanion.insert(
+              id: 'v1',
+              novelId: 'n-exp',
+              name: '第一卷：雾起',
+              outline: const Value('第一卷卷纲'),
+              sortOrder: 1,
+            ),
+          );
+          await db.upsertChapter(
+            ChaptersCompanion.insert(
+              id: 'ch1',
+              volumeId: 'v1',
+              title: '第1章 初遇',
+              content: const Value('已有正文'),
+              sortOrder: 1,
+              updatedAt: now,
+            ),
+          );
+        });
+
+        final errors = await captureLayoutErrors(() async {
+          await tester.pumpWidget(
+            wrapIPhone7(
+              db: db,
+              blobs: blobs,
+              vault: vault,
+              home: Scaffold(
+                appBar: AppBar(title: const Text('助手增强测试')),
+                body: const AssistantChatView(novelId: 'n-exp'),
+              ),
+            ),
+          );
+          await flushAsyncAndPump(tester, rounds: 5);
+
+          // Writing mode shows quick-action chips & top-bar arc planning chip
+          expect(find.text('查卷纲'), findsOneWidget);
+          expect(find.text('查原文'), findsOneWidget);
+          expect(find.text('巡检伏笔'), findsOneWidget);
+          expect(find.text('规划新卷'), findsOneWidget);
+
+          // Tap '规划新卷' in top bar to launch on-demand arc_expansion mode
+          await tester.tap(find.text('规划新卷'));
+          await flushAsyncAndPump(tester, rounds: 4);
+
+          expect(find.text('新卷共创'), findsOneWidget);
+          expect(find.text('新卷增量共创已就绪'), findsOneWidget);
+          expect(find.text('返回助手'), findsOneWidget);
+          expect(find.text('跳过问答直接规划结构'), findsOneWidget);
+
+          final inputRect = tester.getRect(find.byType(TextField));
+          expect(inputRect.bottom, lessThanOrEqualTo(iPhone7Height));
+
+          // Keyboard open (260pt) in writing mode keeps TextField visible above keyboard
+          await tester.tap(find.text('返回助手'));
+          await flushAsyncAndPump(tester, rounds: 4);
+          expect(find.text('写作助手'), findsOneWidget);
+
+          await tester.pumpWidget(
+            wrapIPhone7(
+              db: db,
+              blobs: blobs,
+              vault: vault,
+              keyboardHeight: 260,
+              home: Scaffold(
+                resizeToAvoidBottomInset: true,
+                appBar: AppBar(title: const Text('助手键盘测试')),
+                body: const AssistantChatView(novelId: 'n-exp'),
+              ),
+            ),
+          );
+          await flushAsyncAndPump(tester, rounds: 4);
+          final kbInput = tester.getRect(find.byType(TextField));
+          expect(kbInput.bottom, lessThanOrEqualTo(iPhone7Height - 260));
         });
 
         expect(errors, isEmpty);

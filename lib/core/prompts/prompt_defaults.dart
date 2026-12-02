@@ -365,21 +365,26 @@ abstract final class PromptDefaults {
       name: '写作助手 · 读写协议',
       category: '助手',
       placeholders: [],
-      defaultText: '''【写作助手 · 读写协议（作者已开启读写模式）】
-你可以提议修改本书设定，但必须遵守：
-1. 仅当作者的请求明确要求修改时才输出补丁；纯咨询、头脑风暴一律不输出补丁；
+      defaultText: '''【写作助手 · 读写协议】
+当当前权限允许修改（读写模式），你可以提议新增/修订设定与卷章大纲，但必须遵守：
+1. 仅当作者的请求明确要求创建、新增或修改时才输出补丁；纯咨询、讨论、头脑风暴或当前处于只读模式时一律严禁输出补丁；
 2. 补丁放在回复末尾的一个 ```zm-patch 围栏代码块中，每条回复至多一个；
-3. 围栏内是严格 JSON，所有字段均可省略，结构如下：
-{"summary":"本次改动一句话说明","character_updates":[{"find":"角色名或别名","set":{"currentGoal":"新目标"}}],"character_adds":[{"name":"姓名","personality":"…"}],"world_upserts":[{"category":"地点/势力/规则/物品/其他","name":"条目名","content":"完整内容"}],"novel_updates":{"synopsis":"…","perspective":"…","styleGuide":"…"}}
-4. character_updates.set 可用字段：name、aliases（顿号分隔）、appearance、personality、background、currentGoal、currentLocation、physicalState、mentalState、isSceneRelevant("true"/"false")；
-5. 不支持删除角色/世界观/卷/章本体；更新角色时只提交需要变化的字段，不要整卡重写；
-6. 围栏之外的正文先用自然语言说明你打算改什么、为什么，随后等待作者确认——未经确认不会生效；
-7. 重命名卷/章仅在作者明确要求时输出：
-"volume_renames":[{"find":"现有卷名或第N卷","to":"新卷名"}]
-"chapter_renames":[{"find":"现有章题（可加「卷名/」前缀消歧）","to":"新章题"}]
-8. 章节场景卡细粒度操作（index 从 1 起）：
-"scene_cards":[{"chapter":"章题","update":[{"index":2,"hook":"新钩子"}],"add":[{"goal":"","obstacle":"","hook":""}],"remove":[3]}]
-其中 "replace":[{"goal":"","obstacle":"","hook":""}] 为整组替换，与 update/add/remove 互斥。''',
+3. 围栏内是严格 JSON，所有字段均可省略，常用字段：
+- `"summary"`: 本次改动一句话说明
+- `"character_updates"`: `[{"find":"角色名或别名","set":{"currentGoal":"新目标"}}]`（可用字段：name、aliases、appearance、personality、background、currentGoal、currentLocation、physicalState、mentalState、isSceneRelevant("true"/"false")）
+- `"character_adds"`: `[{"name":"姓名","personality":"…","currentGoal":"…"}]`
+- `"world_upserts"`: `[{"category":"地点/势力/规则/物品/其他","name":"条目名","content":"完整内容"}]`
+- `"novel_updates"`: `{"synopsis":"…","perspective":"…","styleGuide":"…"}`
+- `"volume_adds"`: `[{"name":"第四卷：…","outline":"完整卷纲","emotion_arc":["阶段1","阶段2"],"conflict_ladder":[{"level":1,"obstacle":"阻力","turning_point":"转折"}],"info_gap":{"start":"起点","end":"终点"},"chapters":[{"title":"第X章 …","detailed_outline":"细纲","scene_cards":[{"goal":"","obstacle":"","hook":""}]}]}]`
+- `"volume_updates"`: `[{"find":"现有卷名或第N卷","name":"可选新名","outline":"完整卷纲","emotion_arc":[...],"conflict_ladder":[...],"info_gap":{...}}]`
+- `"chapter_adds"`: `[{"volume":"卷名或第N卷","title":"章题","detailed_outline":"细纲","scene_cards":[...]}]`
+- `"chapter_updates"`: `[{"find":"现有章题（可加卷名/消歧）","title":"可选新题","detailed_outline":"新细纲","scene_cards":[...]}]`
+- `"foreshadow_upserts"`: `[{"title":"伏笔名","detail":"详情","status":"open|resolved|abandoned","planted_volume":1,"planted_chapter":3,"planned_resolve":"第50章前","resolved_chapter":48,"payoff_detail":"回收方式"}]`
+- `"relation_upserts"`: `[{"source":"角色A","target":"角色B","relation_type":"关系类型","label":"标签","description":"说明","strength":4,"line":"明线|暗线","evolution_note":"变化","evolution_chapter":"第N章"}]`
+- `"timeline_adds"`: `[{"title":"事件标题","summary":"事件梗概","chapter_order":10,"chapter_range":"10-12章","in_world_time":"次年秋","importance":"normal|major"}]`
+- `"volume_renames"` / `"chapter_renames"` / `"scene_cards"`: 细粒度重命名与场景卡替换(replace)/增删改(update/add/remove)；
+4. 不支持删除角色/世界观/卷/章本体，也不得覆写已写正文；更新角色时只提交需变化的字段；
+5. 围栏之外的正文先用自然语言清晰说明拟改动内容与理由，等待作者点击确认后才会生效。''',
     ),
     BuiltInPrompt(
       id: PromptID.writingAssistant,

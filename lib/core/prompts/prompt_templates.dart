@@ -269,18 +269,24 @@ $draftContent''';
     required PromptLibraryState library,
     required String context,
     required List<String> targets,
+    String? staticContext,
     String? supplement,
   }) {
-    final system = _appendSupplement(
+    final baseSystem = _appendSupplement(
       library.resolvedText(PromptID.creationVolumeBatch),
       supplement,
     );
+    final system = (staticContext != null && staticContext.trim().isNotEmpty)
+        ? '$baseSystem\n\n${staticContext.trim()}'
+        : baseSystem;
     final list = [
       for (var i = 0; i < targets.length; i++) '${i + 1}. ${targets[i]}',
     ].join('\n');
-    final user = '【作品背景】\n$context\n\n【本批待生成卷】\n$list';
+    final user = context.trim().isEmpty
+        ? '【本批待生成卷】\n$list'
+        : '【本批上下文】\n$context\n\n【本批待生成卷】\n$list';
     return [
-      LLMMessage(role: LLMRole.system, content: system),
+      LLMMessage(role: LLMRole.system, content: system, cacheControl: true),
       LLMMessage(role: LLMRole.user, content: user),
     ];
   }
@@ -296,7 +302,7 @@ $draftContent''';
     );
     final user = '【作品背景】\n$context\n\n请根据目标卷名与本章数，输出该卷全部章节标题。';
     return [
-      LLMMessage(role: LLMRole.system, content: system),
+      LLMMessage(role: LLMRole.system, content: system, cacheControl: true),
       LLMMessage(role: LLMRole.user, content: user),
     ];
   }
@@ -305,18 +311,24 @@ $draftContent''';
     required PromptLibraryState library,
     required String context,
     required List<String> targets,
+    String? staticContext,
     String? supplement,
   }) {
-    final system = _appendSupplement(
+    final baseSystem = _appendSupplement(
       library.resolvedText(PromptID.creationChapterBatch),
       supplement,
     );
+    final system = (staticContext != null && staticContext.trim().isNotEmpty)
+        ? '$baseSystem\n\n${staticContext.trim()}'
+        : baseSystem;
     final list = [
       for (var i = 0; i < targets.length; i++) '${i + 1}. ${targets[i]}',
     ].join('\n');
-    final user = '【作品背景】\n$context\n\n【本批待生成章节】\n$list';
+    final user = context.trim().isEmpty
+        ? '【本批待生成章节】\n$list'
+        : '【本批上下文】\n$context\n\n【本批待生成章节】\n$list';
     return [
-      LLMMessage(role: LLMRole.system, content: system),
+      LLMMessage(role: LLMRole.system, content: system, cacheControl: true),
       LLMMessage(role: LLMRole.user, content: user),
     ];
   }

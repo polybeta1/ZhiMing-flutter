@@ -391,17 +391,25 @@ abstract final class ContextBuilder {
     final positions = bundle.globalIndexMap();
     final anchorIndex = bundle.allChaptersInOrder.length + 1;
 
-    final world = bundle.worldEntries
+    final sortedWorld = ([...bundle.worldEntries]
+          ..sort((a, b) {
+            final c = a.sortOrder.compareTo(b.sortOrder);
+            return c != 0 ? c : a.id.compareTo(b.id);
+          }))
         .take(maxWorldEntries)
         .map((w) => '- [${w.category}] ${w.name}：${w.content}')
         .toList();
-    if (world.isNotEmpty) {
-      staticCandidates.add(('世界观', '【世界观条目】\n${world.join('\n')}'));
+    if (sortedWorld.isNotEmpty) {
+      staticCandidates.add(('世界观', '【世界观条目】\n${sortedWorld.join('\n')}'));
     }
     if (bundle.volumes.isNotEmpty) {
-      staticCandidates.add(('全书结构', '【全书结构】\n${_structureText(bundle)}'));
+      staticCandidates.add(('全书结构', '【全书结构】\n${_assistantStructureIndex(bundle)}'));
     }
-    final sceneRelevantChars = bundle.characters
+    final sceneRelevantChars = ([...bundle.characters]
+          ..sort((a, b) {
+            final c = a.sortOrder.compareTo(b.sortOrder);
+            return c != 0 ? c : a.id.compareTo(b.id);
+          }))
         .where((c) => c.isSceneRelevant)
         .take(maxSceneCharacters)
         .toList();
@@ -419,6 +427,19 @@ abstract final class ContextBuilder {
         staticCandidates.add(('人物关系网', relBlock));
       }
     }
+    final openFs = bundle.foreshadowings.where((f) => f.status == 'open').length;
+    final hasSource = (bundle.novel.sourceProfileId ?? '').trim().isNotEmpty;
+    staticCandidates.add((
+      '作品资料总览',
+      '【作品资料总览】共 ${bundle.volumes.length} 卷 ${bundle.allChaptersInOrder.length} 章'
+          '｜角色 ${bundle.characters.length} 位'
+          '｜世界观 ${bundle.worldEntries.length} 条'
+          '｜人物关系 ${bundle.relations.length} 条'
+          '｜伏笔 $openFs 未回收/${bundle.foreshadowings.length} 总计'
+          '｜时间线 ${bundle.timelineEvents.length} 条'
+          '${hasSource ? '｜已关联原作档案' : ''}'
+          '（如需完整卷纲、章节正文/细纲或全量设定，请调用 zm-tool 按需查阅）',
+    ));
 
     final prevSums = _summariesBefore(anchorIndex, bundle, positions, limit: 3);
     if (prevSums.isNotEmpty) {
@@ -810,6 +831,29 @@ abstract final class ContextBuilder {
           return titles.isEmpty
               ? '◇ ${v.volume.name}$mark'
               : '◇ ${v.volume.name}$mark：$titles';
+        })
+        .join('\n');
+  }
+
+  /// 助手专用紧凑目录索引：标注每卷序号/章数/卷纲状态；总章数 > 80 时每卷折叠中段章节标题以保护 KV 前缀瘦身
+  static String _assistantStructureIndex(NovelBundle bundle) {
+    final compact = bundle.allChaptersInOrder.length > 80;
+    return bundle.volumes
+        .map((v) {
+          final hasOutline = (v.volume.outline ?? '').trim().isNotEmpty;
+          final header =
+              '◇ 第${v.volume.sortOrder}卷 ${v.volume.name}（${v.chapters.length}章｜${hasOutline ? '有卷纲' : '无卷纲'}）';
+          if (v.chapters.isEmpty) return header;
+          final allTitles = v.chapters.map((c) => c.chapter.title).toList();
+          final String titlesStr;
+          if (!compact || allTitles.length <= 10) {
+            titlesStr = allTitles.join('、');
+          } else {
+            final head = allTitles.take(3).join('、');
+            final tail = allTitles.skip(allTitles.length - 5).join('、');
+            titlesStr = '$head、……（略 ${allTitles.length - 8} 章）、$tail';
+          }
+          return '$header：$titlesStr';
         })
         .join('\n');
   }

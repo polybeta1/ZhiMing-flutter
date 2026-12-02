@@ -9,6 +9,7 @@ import '../../core/widgets/zm_widgets.dart';
 import '../../domain/models/novel_domain.dart';
 import '../../domain/writing/chapter_ledger.dart';
 import '../../domain/writing/writing_director_config.dart';
+import '../assistant/assistant_chat_view.dart';
 import '../editor/auto_write_sheet.dart';
 import '../editor/chapter_editor_widget.dart';
 import '../outline/outline_and_foreshadow_view.dart';
@@ -222,6 +223,12 @@ class _NovelWorkspacePageState extends ConsumerState<NovelWorkspacePage> {
             0 => _buildWritingSection(isDesktop),
             1 => OutlineAndForeshadowView(
               novelId: widget.novelId,
+              onPlanNewVolume: () {
+                ref
+                    .read(arcExpansionTriggerProvider(widget.novelId).notifier)
+                    .trigger();
+                setState(() => _section = 3);
+              },
               onJumpToChapter: (chId) async {
                 if (isDesktop) {
                   setState(() {

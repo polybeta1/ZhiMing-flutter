@@ -34,10 +34,12 @@ class OutlineAndForeshadowView extends ConsumerStatefulWidget {
     super.key,
     required this.novelId,
     this.onJumpToChapter,
+    this.onPlanNewVolume,
   });
 
   final String novelId;
   final ValueChanged<String>? onJumpToChapter;
+  final VoidCallback? onPlanNewVolume;
 
   @override
   ConsumerState<OutlineAndForeshadowView> createState() =>
@@ -105,7 +107,10 @@ class _OutlineAndForeshadowViewState
         ),
         Expanded(
           child: switch (_tab) {
-            0 => _OutlineListPane(novelId: widget.novelId),
+            0 => _OutlineListPane(
+              novelId: widget.novelId,
+              onPlanNewVolume: widget.onPlanNewVolume,
+            ),
             1 => _ForeshadowListPane(novelId: widget.novelId),
             _ => _TimelinePane(
               novelId: widget.novelId,
@@ -119,8 +124,9 @@ class _OutlineAndForeshadowViewState
 }
 
 class _OutlineListPane extends ConsumerStatefulWidget {
-  const _OutlineListPane({required this.novelId});
+  const _OutlineListPane({required this.novelId, this.onPlanNewVolume});
   final String novelId;
+  final VoidCallback? onPlanNewVolume;
 
   @override
   ConsumerState<_OutlineListPane> createState() => _OutlineListPaneState();
@@ -389,14 +395,40 @@ class _OutlineListPaneState extends ConsumerState<_OutlineListPane> {
               AppTokens.s4,
               4,
             ),
-            child: Align(
-              alignment: Alignment.centerRight,
-              child: EffortCompactChip(
-                value: _batchEffort,
-                provider: ref.watch(defaultProviderProvider),
-                enabled: !_batchRunning,
-                onChanged: (v) => setState(() => _batchEffort = v),
-              ),
+            child: Row(
+              children: [
+                if (widget.onPlanNewVolume != null) ...[
+                  Flexible(
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: FilledButton.tonalIcon(
+                        style: const ButtonStyle(
+                          visualDensity: VisualDensity.compact,
+                          padding: WidgetStatePropertyAll(
+                            EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                          ),
+                        ),
+                        onPressed:
+                            _batchRunning ? null : widget.onPlanNewVolume,
+                        icon: const Icon(Icons.auto_awesome_rounded, size: 15),
+                        label: const Text(
+                          'AI 规划新卷',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                ] else
+                  const Spacer(),
+                EffortCompactChip(
+                  value: _batchEffort,
+                  provider: ref.watch(defaultProviderProvider),
+                  enabled: !_batchRunning,
+                  onChanged: (v) => setState(() => _batchEffort = v),
+                ),
+              ],
             ),
           ),
           if (_batchRunning)

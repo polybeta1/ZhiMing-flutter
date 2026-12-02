@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:dio/dio.dart';
+import 'package:drift/drift.dart' show Value;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -28,12 +29,24 @@ import '../../core/widgets/zm_widgets.dart';
 import '../../domain/creation/creation_session_engine.dart';
 import '../../domain/models/blueprint_models.dart';
 import '../../domain/models/novel_domain.dart';
-import '../../domain/source/novel_local_indexer.dart';
 import '../../domain/writing/assistant_patch.dart';
-import '../../domain/writing/assistant_search.dart';
+import '../../domain/writing/assistant_tools.dart';
 import '../../domain/writing/context_builder.dart';
 import '../app_settings/model_selector_sheet.dart';
 import 'blueprint_review_card.dart';
+
+/// 跨页面触发「增量新卷共创（Arc Expansion）」模式（如从「大纲伏笔」页一键唤起）
+class ArcExpansionTriggerNotifier extends FamilyNotifier<int, String> {
+  @override
+  int build(String arg) => 0;
+
+  void trigger() => state++;
+}
+
+final arcExpansionTriggerProvider =
+    NotifierProvider.family<ArcExpansionTriggerNotifier, int, String>(
+      ArcExpansionTriggerNotifier.new,
+    );
 
 /// 块淘汰（Block Eviction）对话窗口裁剪：
 /// 以 [blockSize] 为单位整块丢弃最旧消息，使连续 [blockSize] 轮共享同一对话前缀，
@@ -54,8 +67,9 @@ List<T> selectCacheFriendlyHistory<T>(
 }
 
 /// 作品助手统一视图：
-/// - 若作品存在未完成的立项会话，自动打开「立项共创（五阶段状态机 + Drift 持久化恢复）」；
-/// - 否则打开「写作助手（单一显式只读/读写胶囊 + zm-patch 逐项确认卡）」。
+/// - 若作品存在未完成的初始立项会话，自动打开「立项共创（五阶段状态机 + Drift 持久化恢复）」；
+/// - 若作者在写作中途点击「规划新卷」，随时进入可暂停/可恢复的「新卷共创（arc_expansion）」模式；
+/// - 否则打开「写作助手（本地按需工具集 zm-tool + 双断点 KV Cache + zm-patch v2 逐项确认卡）」。
 class AssistantChatView extends ConsumerStatefulWidget {
   const AssistantChatView({
     super.key,
@@ -92,13 +106,24 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
   bool _streaming = false;
   String _streamingBuffer = '';
   String? _error;
+  bool _hasExpansionDraft = false;
+  int _handledExpansionTrigger = 0;
+
   AssistantPatch? _pendingPatch;
-  List<String> _pendingPatchLines = const [];
+  List<AssistantPatchPreviewItem> _pendingPatchItems = const [];
+  final Set<String> _selectedPatchItemIds = {};
+  final Set<String> _expandedPatchItemIds = {};
+
   CancelToken? _cancel;
   final Map<String, ({String text, double seconds, UsageReport? usage})>
   _messageThinkings = {};
+  final Map<String, List<String>> _messageToolTraces = {};
+  final Map<String, String> _sentDynamicPrefixByMsgId = {};
+  String? _lastDynamicFingerprint;
 
-  bool get _isCreation => _thread?.purpose == 'creation';
+  bool get _isCreation =>
+      _thread?.purpose == 'creation' || _thread?.purpose == 'arc_expansion';
+  bool get _isArcExpansion => _thread?.purpose == 'arc_expansion';
 
   @override
   void initState() {
@@ -128,6 +153,38 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
     } catch (_) {}
   }
 
+  Future<ChatThread> _ensureThread(
+    AppDatabase db,
+    String purpose, {
+    bool skipsClarification = false,
+  }) async {
+    final threads = await db.getChatThreads(widget.novelId);
+    final existing = threads.where((t) => t.purpose == purpose).firstOrNull;
+    if (existing != null) return existing;
+
+    final id = _uuid.v4();
+    await db.upsertChatThread(
+      ChatThreadsCompanion.insert(
+        id: id,
+        novelId: widget.novelId,
+        purpose: purpose,
+        skipsClarification: Value(skipsClarification),
+        createdAt: DateTime.now(),
+      ),
+    );
+    return (await db.getChatThreads(
+      widget.novelId,
+    )).firstWhere((t) => t.id == id);
+  }
+
+  Future<void> _refreshExpansionDraftFlag(AppDatabase db) async {
+    final threads = await db.getChatThreads(widget.novelId);
+    final exp = threads.where((t) => t.purpose == 'arc_expansion').firstOrNull;
+    final hasCache =
+        exp != null && (await db.loadCreationCache(exp.id)) != null;
+    if (mounted) setState(() => _hasExpansionDraft = hasCache);
+  }
+
   Future<void> _initThread() async {
     final db = ref.read(appDatabaseProvider);
     final repo = ref.read(novelRepositoryProvider);
@@ -138,29 +195,28 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
     }
 
     final pendingCreation = await repo.hasPendingCreationThread(widget.novelId);
+    final triggerVal = ref.read(arcExpansionTriggerProvider(widget.novelId));
+    if (!pendingCreation && triggerVal > _handledExpansionTrigger) {
+      _handledExpansionTrigger = triggerVal;
+      await _openArcExpansion(fromInit: true);
+      return;
+    }
+
     final threads = await db.getChatThreads(widget.novelId);
     ChatThread? target;
     if (pendingCreation) {
       target = threads.where((t) => t.purpose == 'creation').firstOrNull;
     }
-    target ??= threads.where((t) => t.purpose == 'writing').firstOrNull;
-    if (target == null) {
-      final id = _uuid.v4();
-      final now = DateTime.now();
-      await db.upsertChatThread(
-        ChatThreadsCompanion.insert(
-          id: id,
-          novelId: widget.novelId,
-          purpose: 'writing',
-          createdAt: now,
-        ),
-      );
-      target = (await db.getChatThreads(
-        widget.novelId,
-      )).where((t) => t.id == id).first;
-    }
+    target ??= await _ensureThread(db, 'writing');
+
+    final expThread = threads
+        .where((t) => t.purpose == 'arc_expansion')
+        .firstOrNull;
+    final hasExpDraft =
+        expThread != null && (await db.loadCreationCache(expThread.id)) != null;
 
     _thread = target;
+    _hasExpansionDraft = hasExpDraft;
 
     if (target.purpose == 'creation') {
       final cachedJson = await db.loadCreationCache(target.id);
@@ -201,6 +257,118 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
     if (mounted) setState(() => _loading = false);
   }
 
+  Future<void> _openArcExpansion({bool fromInit = false}) async {
+    if (_streaming) return;
+    final db = ref.read(appDatabaseProvider);
+    final repo = ref.read(novelRepositoryProvider);
+    final thread = await _ensureThread(db, 'arc_expansion');
+    final cachedJson = await db.loadCreationCache(thread.id);
+
+    CreationSessionState state;
+    if (cachedJson != null) {
+      try {
+        state = CreationSessionState.fromJson(
+          jsonDecode(cachedJson) as Map<String, dynamic>,
+        );
+        state.mode = CreationSessionMode.arcExpansion;
+      } catch (_) {
+        state = CreationSessionState(mode: CreationSessionMode.arcExpansion);
+      }
+    } else {
+      final bundle = await repo.loadBundle(widget.novelId);
+      final sourceCtx = bundle == null
+          ? null
+          : await widget.resolveSourceContext?.call(bundle);
+      final anchor = bundle == null
+          ? ''
+          : CreationSessionEngine.buildExpansionAnchor(
+              bundle,
+              sourceContext: sourceCtx,
+            );
+      state = CreationSessionState(
+        mode: CreationSessionMode.arcExpansion,
+        existingBookAnchor: anchor,
+      );
+      await db.saveCreationCache(thread.id, jsonEncode(state.toJson()));
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _thread = thread;
+      _engine = CreationSessionEngine(state);
+      _error = null;
+      _pendingPatch = null;
+      _pendingPatchItems = const [];
+      _hasExpansionDraft = true;
+      if (fromInit) _loading = false;
+    });
+    _scrollToBottom();
+  }
+
+  Future<void> _switchToWritingThread() async {
+    if (_streaming) return;
+    await _persistCreationState();
+    final db = ref.read(appDatabaseProvider);
+    final writing = await _ensureThread(db, 'writing');
+    await _refreshExpansionDraftFlag(db);
+    if (!mounted) return;
+    setState(() {
+      _thread = writing;
+      _engine = null;
+      _error = null;
+    });
+    _scrollToBottom();
+  }
+
+  Future<void> _discardArcExpansion() async {
+    final thread = _thread;
+    if (thread == null || thread.purpose != 'arc_expansion' || _streaming) return;
+    final ok = await showZmConfirmDialog(
+      context,
+      title: '放弃当前新卷规划草稿？',
+      message: '将清空尚未落库的新卷规划进度，不影响已有卷章与正文。',
+      confirmLabel: '放弃草稿',
+      destructive: true,
+    );
+    if (!ok) return;
+    final db = ref.read(appDatabaseProvider);
+    await db.deleteCreationCache(thread.id);
+    await db.clearChatMessages(thread.id);
+    final writing = await _ensureThread(db, 'writing');
+    if (!mounted) return;
+    setState(() {
+      _thread = writing;
+      _engine = null;
+      _hasExpansionDraft = false;
+      _error = null;
+    });
+  }
+
+  Future<void> _toggleSkipClarification(bool value) async {
+    final thread = _thread;
+    if (thread == null) return;
+    final db = ref.read(appDatabaseProvider);
+    await db.upsertChatThread(
+      ChatThreadsCompanion.insert(
+        id: thread.id,
+        novelId: thread.novelId,
+        purpose: thread.purpose,
+        skipsClarification: Value(value),
+        createdAt: thread.createdAt,
+      ),
+    );
+    if (!mounted) return;
+    setState(() {
+      _thread = ChatThread(
+        id: thread.id,
+        novelId: thread.novelId,
+        purpose: thread.purpose,
+        skipsClarification: value,
+        createdAt: thread.createdAt,
+      );
+    });
+  }
+
   ProviderRecord? get _activeProvider =>
       _sessionProvider ?? ref.read(defaultProviderProvider);
 
@@ -210,6 +378,7 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
     String? thinkingText,
     double thinkingSeconds = 0,
     UsageReport? usage,
+    List<String>? toolTraces,
   }) async {
     final thread = _thread;
     if (thread == null || content.trim().isEmpty) return null;
@@ -220,6 +389,9 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
         seconds: thinkingSeconds,
         usage: usage,
       );
+    }
+    if (toolTraces != null && toolTraces.isNotEmpty) {
+      _messageToolTraces[id] = toolTraces;
     }
     await ref
         .read(appDatabaseProvider)
@@ -319,8 +491,14 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
     if (bundle == null) return;
     final lib = ref.read(promptLibraryProvider);
 
-    // 补充约束：智能标签命中 + R18 + 文风对齐
+    // 补充约束：增量前情锚点 + 智能标签命中 + R18 + 文风对齐
     final supplements = <String>[];
+    if (engine.state.isExpansion &&
+        engine.state.existingBookAnchor.trim().isNotEmpty &&
+        kind != CreationStreamKind.volumeBatch &&
+        kind != CreationStreamKind.chapterBatch) {
+      supplements.add(engine.state.existingBookAnchor.trim());
+    }
     final enabledTags = decodeStringList(bundle.novel.enabledTagIdsJson);
     final tagSup = lib.matchedSupplement(enabledTags, engine.state.brief);
     if (tagSup != null) supplements.add(tagSup);
@@ -375,7 +553,8 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
         if (targets.isEmpty) return;
         msgs = PromptTemplates.creationVolumeBatch(
           library: lib,
-          context: engine.volumeBatchContext(targets, sourceWindow: sourceCtx),
+          staticContext: engine.staticBatchContext(sourceWindow: sourceCtx),
+          context: engine.dynamicVolumeBatchContext(targets),
           targets: targets,
           supplement: supplement,
         );
@@ -399,7 +578,8 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
         if (targets.isEmpty) return;
         msgs = PromptTemplates.creationChapterBatch(
           library: lib,
-          context: engine.chapterBatchContext(targets, sourceWindow: sourceCtx),
+          staticContext: engine.staticBatchContext(sourceWindow: sourceCtx),
+          context: engine.dynamicChapterBatchContext(targets),
           targets: targets,
           supplement: supplement,
         );
@@ -435,6 +615,7 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
         config: GenerationConfig(
           temperature: provider.temperature,
           maxTokens: provider.maxTokens,
+          enablePromptCacheControl: true,
         ),
         cancelToken: _cancel,
       )) {
@@ -509,15 +690,46 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
     final engine = _engine;
     final bp = engine?.state.blueprint;
     if (engine == null || bp == null) return;
+    final db = ref.read(appDatabaseProvider);
+
+    if (_isArcExpansion) {
+      final summary = await CreationSessionEngine.persistExpansionToDb(
+        db: db,
+        novelId: widget.novelId,
+        blueprint: bp,
+      );
+      engine.state.phase = CreationPhase.confirmed;
+      if (_thread != null) {
+        await db.deleteCreationCache(_thread!.id);
+        await db.clearChatMessages(_thread!.id);
+      }
+      final writing = await _ensureThread(db, 'writing');
+      if (mounted) {
+        setState(() {
+          _thread = writing;
+          _engine = null;
+          _hasExpansionDraft = false;
+          _error = null;
+        });
+        showZmSnackBar(
+          context,
+          '已增量落库 ${summary.volumes} 卷 ${summary.chapters} 章'
+          '${summary.characters > 0 ? ' · 新增 ${summary.characters} 角色' : ''}'
+          '${summary.foreshadowings > 0 ? ' · 登记 ${summary.foreshadowings} 伏笔' : ''}！',
+        );
+        widget.onCreationConfirmed?.call();
+      }
+      return;
+    }
 
     await CreationSessionEngine.persistBlueprintToDb(
-      db: ref.read(appDatabaseProvider),
+      db: db,
       novelId: widget.novelId,
       blueprint: bp,
     );
     engine.state.phase = CreationPhase.confirmed;
     if (_thread != null) {
-      await ref.read(appDatabaseProvider).deleteCreationCache(_thread!.id);
+      await db.deleteCreationCache(_thread!.id);
     }
     if (mounted) {
       showZmSnackBar(context, '作品蓝图已落库，可以开始写作了！');
@@ -525,7 +737,7 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
     }
   }
 
-  // ---- 写作助手对话（含只读/读写 zm-patch） ----
+  // ---- 写作助手对话（本地按需工具集 zm-tool + 双断点 KV Cache + zm-patch v2） ----
 
   Future<void> _sendWritingAssistant() async {
     final provider = _activeProvider;
@@ -538,78 +750,67 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
     final lib = ref.read(promptLibraryProvider);
 
     final styleCard = await widget.resolveStyleCard?.call(bundle);
-    final rwProtocol = _accessMode == AssistantAccessMode.readWrite
-        ? lib.resolvedText(PromptID.assistantReadWrite)
-        : null;
+    // 读写协议常驻 system 以稳固 KV Prefix Cache，权限开关只作为动态末尾状态说明
+    final rwProtocol = lib.resolvedText(PromptID.assistantReadWrite);
     final r18Text = bundle.novel.r18Enabled
         ? await lib.r18Supplement(bundle.novel.synopsis)
         : null;
 
     final budget = PromptTemplates.adjustedInputBudget(
       provider.contextBudgetChars,
-      [rwProtocol, r18Text, styleCard, provider.systemPromptExtra],
+      [
+        AssistantToolProtocol.systemInstruction,
+        rwProtocol,
+        r18Text,
+        styleCard,
+        provider.systemPromptExtra,
+      ],
     );
     final refCtx = ContextBuilder.buildAssistantContext(
       bundle: bundle,
       budgetChars: budget,
     );
 
-    // 仅将静态/低频变动内容放入 system，并显式标记 cacheControl 命中 KV Prefix Cache
-    final systemParts = <String>[
-      PromptTemplates.writingAssistantSystem(
-        library: lib,
-        title: bundle.novel.title,
-        synopsis: bundle.novel.synopsis,
-        styleGuide: bundle.novel.styleGuide,
-        styleCard: styleCard,
-      ),
-      if (rwProtocol != null && rwProtocol.trim().isNotEmpty) rwProtocol.trim(),
-      if (r18Text != null && r18Text.trim().isNotEmpty) r18Text.trim(),
-      if (provider.systemPromptExtra != null &&
-          provider.systemPromptExtra!.trim().isNotEmpty)
-        provider.systemPromptExtra!.trim(),
-      AssistantSearchProtocol.systemInstruction,
-      if (refCtx.staticPrefix.trim().isNotEmpty)
-        '【当前作品档案】\n${refCtx.staticPrefix.trim()}',
-    ];
+    final systemBase = PromptTemplates.writingAssistantSystem(
+      library: lib,
+      title: bundle.novel.title,
+      synopsis: bundle.novel.synopsis,
+      styleGuide: bundle.novel.styleGuide,
+      styleCard: styleCard,
+    );
 
     final dbMsgs = await ref.read(appDatabaseProvider).getChatMessages(thread.id);
     final recent = selectCacheFriendlyHistory(dbMsgs);
-
-    final msgs = <LLMMessage>[
-      LLMMessage(
-        role: LLMRole.system,
-        content: systemParts.join('\n\n'),
-        cacheControl: true,
-      ),
-      for (final m in recent)
-        LLMMessage(
-          role: m.role == 'user' ? LLMRole.user : LLMRole.assistant,
-          content: m.content.length > PromptLimits.historyMessageCap
-              ? m.content.substring(0, PromptLimits.historyMessageCap)
-              : m.content,
-        ),
-    ];
-
-    // 将动态状态仅注入最新一条 user 消息，确保历史对话轮次保持字节级不变
     final dynamicState = refCtx.dynamicSuffix.trim().isNotEmpty
         ? refCtx.dynamicSuffix.trim()
         : (refCtx.staticPrefix.trim().isEmpty ? refCtx.rendered.trim() : '');
-    if (dynamicState.isNotEmpty) {
-      final lastUserIdx = msgs.lastIndexWhere((m) => m.role == LLMRole.user);
-      if (lastUserIdx != -1) {
-        final prev = msgs[lastUserIdx];
-        msgs[lastUserIdx] = LLMMessage(
-          role: LLMRole.user,
-          content: '【实时作品动态状态】\n$dynamicState\n\n${prev.content}',
-        );
-      }
+
+    final assembled = AssistantPromptAssembler.buildMessages(
+      systemBase: systemBase,
+      rwProtocol: rwProtocol,
+      r18Text: r18Text,
+      providerExtra: provider.systemPromptExtra,
+      staticPrefix: refCtx.staticPrefix,
+      history: [
+        for (final m in recent)
+          (id: m.id, role: m.role, content: m.content),
+      ],
+      dynamicState: dynamicState,
+      accessMode: _accessMode,
+      sentDynamicPrefixByMsgId: _sentDynamicPrefixByMsgId,
+      lastSentDynamicFingerprint: _lastDynamicFingerprint,
+    );
+    if (assembled.currentMsgId != null &&
+        assembled.currentDynamicPrefix != null) {
+      _sentDynamicPrefixByMsgId[assembled.currentMsgId!] =
+          assembled.currentDynamicPrefix!;
     }
+    _lastDynamicFingerprint = assembled.newDynamicFingerprint;
 
     if (!mounted) return;
     if (!await PromptGuard.authorize(
       context,
-      totalChars: msgs.totalContentChars,
+      totalChars: assembled.messages.totalContentChars,
     )) {
       return;
     }
@@ -619,10 +820,19 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
       _error = null;
       _streamingBuffer = '';
       _pendingPatch = null;
+      _pendingPatchItems = const [];
+      _selectedPatchItemIds.clear();
+      _expandedPatchItemIds.clear();
     });
     _cancel = CancelToken();
     _progress.begin();
     await _enableWakelockSafely();
+
+    final executor = AssistantToolExecutor(
+      bundle: bundle,
+      blobStore: ref.read(blobStoreProvider),
+      resolveSourceContext: widget.resolveSourceContext,
+    );
 
     try {
       final client = await createClientForProvider(
@@ -630,15 +840,16 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
         ref.read(apiKeyVaultProvider),
         defaultReasoningEffort: _sessionEffort,
       );
-      var activeMsgs = List<LLMMessage>.from(msgs);
+      var activeMsgs = List<LLMMessage>.from(assembled.messages);
       var finalText = '';
-
-      // 最多支持 2 轮本地按需查书（zm-search），每轮 <30ms，字节级复用静态前缀命中 KV Cache
       final thinkingParts = <String>[];
       var totalThinkSec = 0.0;
       UsageReport? lastTurnUsage;
-      for (var searchRound = 0; searchRound <= 2; searchRound++) {
-        if (searchRound > 0) _progress.begin();
+      final collectedTraces = <String>[];
+
+      // 最多支持 4 轮本地工具查阅（zm-tool / 兼容 zm-search），双断点 KV Prefix Cache
+      for (var toolRound = 0; toolRound <= 4; toolRound++) {
+        if (toolRound > 0) _progress.begin();
         final buf = StringBuffer();
         await for (final ev in client.streamChat(
           activeMsgs,
@@ -677,26 +888,27 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
         if (_cancel?.isCancelled ?? false) return;
 
         final roundText = buf.toString().trim();
-        final queries = AssistantSearchProtocol.extractQueries(roundText);
-        if (queries.isNotEmpty && searchRound < 2) {
+        final toolCalls = AssistantToolProtocol.extractCalls(roundText);
+        if (toolCalls.isNotEmpty && toolRound < 4) {
           if (mounted) {
             setState(
-              () => _streamingBuffer = '正在本地查书核对：${queries.join("、")}…',
+              () => _streamingBuffer =
+                  '正在本地查阅资料（第 ${toolRound + 1} 轮）…',
             );
           }
-          final evidence = await _runLocalBookSearch(bundle, queries);
-          activeMsgs = [
-            ...activeMsgs,
-            LLMMessage(role: LLMRole.assistant, content: roundText),
-            LLMMessage(
-              role: LLMRole.user,
-              content:
-                  '【本地查书返回原文证据】\n$evidence\n\n请基于以上真实原文证据直接回答用户问题（不要再输出 zm-search，除非仍有关键缺漏）。',
-            ),
-          ];
+          final toolRes = await executor.execute(toolCalls);
+          collectedTraces.addAll([
+            for (final label in toolRes.traceLabels)
+              '$label（${toolRes.elapsedMs}ms）',
+          ]);
+          activeMsgs = AssistantPromptAssembler.appendToolRound(
+            activeMsgs,
+            assistantToolCallText: roundText,
+            toolEvidenceText: toolRes.output,
+          );
           continue;
         }
-        finalText = AssistantSearchProtocol.stripSearchBlock(roundText);
+        finalText = AssistantToolProtocol.stripToolBlocks(roundText);
         break;
       }
 
@@ -707,18 +919,24 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
           await _appendMessage(
             'assistant',
             extracted.cleanedText.isEmpty
-                ? '已生成设定变更提案，请审阅下方卡片：'
+                ? '已生成设定/大纲变更提案，请审阅下方确认卡片：'
                 : extracted.cleanedText,
             thinkingText: mergedThinking,
             thinkingSeconds: totalThinkSec,
             usage: lastTurnUsage,
+            toolTraces: collectedTraces,
           );
           if (extracted.patch != null) {
             final latestBundle = await repo.loadBundle(widget.novelId);
             if (latestBundle != null && mounted) {
+              final items = extracted.patch!.previewItems(latestBundle);
               setState(() {
                 _pendingPatch = extracted.patch;
-                _pendingPatchLines = extracted.patch!.describe(latestBundle);
+                _pendingPatchItems = items;
+                _selectedPatchItemIds
+                  ..clear()
+                  ..addAll(items.where((e) => !e.isWarning).map((e) => e.id));
+                _expandedPatchItemIds.clear();
               });
               _scrollToBottom();
             }
@@ -730,6 +948,7 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
             thinkingText: mergedThinking,
             thinkingSeconds: totalThinkSec,
             usage: lastTurnUsage,
+            toolTraces: collectedTraces,
           );
         }
       }
@@ -747,58 +966,9 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
     }
   }
 
-  Future<String> _runLocalBookSearch(
-    NovelBundle bundle,
-    List<String> queries,
-  ) async {
-    final chapters = <IndexedChapter>[];
-    var idx = 1;
-    for (final ch in bundle.allChaptersInOrder) {
-      if (ch.chapter.content.trim().isEmpty) continue;
-      chapters.add(
-        IndexedChapter(
-          chapterNo: idx++,
-          title: '${ch.volumeName} · ${ch.chapter.title}',
-          body: ch.chapter.content,
-        ),
-      );
-    }
-
-    NovelLocalIndexer? sourceIndexer;
-    final srcId = bundle.novel.sourceProfileId;
-    if (srcId != null && srcId.isNotEmpty) {
-      final rawSource = await ref
-          .read(blobStoreProvider)
-          .loadText(BlobKinds.continuation, srcId);
-      if (rawSource != null && rawSource.isNotEmpty) {
-        sourceIndexer = NovelLocalIndexer.fromRawText(rawSource);
-      }
-    }
-    final novelIndexer = NovelLocalIndexer.fromChapters(chapters);
-
-    final out = StringBuffer();
-    for (final q in queries) {
-      out.writeln('■ 关键词「$q」：');
-      final novelHits = novelIndexer.grepSpan(q, earliestHits: 1, latestHits: 2);
-      final srcHits =
-          sourceIndexer?.grepSpan(q, earliestHits: 1, latestHits: 2) ?? const [];
-      if (novelHits.isEmpty && srcHits.isEmpty) {
-        out.writeln('  （未在当前作品及关联原作中检索到精确匹配）');
-      } else {
-        for (final h in novelHits) {
-          out.writeln('  [本作] ${h.format()}');
-        }
-        for (final h in srcHits) {
-          out.writeln('  [原作] ${h.format()}');
-        }
-      }
-    }
-    return out.toString().trim();
-  }
-
   Future<void> _applyPatch() async {
     final patch = _pendingPatch;
-    if (patch == null) return;
+    if (patch == null || _selectedPatchItemIds.isEmpty) return;
     final bundle = await ref
         .read(novelRepositoryProvider)
         .loadBundle(widget.novelId);
@@ -806,10 +976,13 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
     final results = await patch.applyToDb(
       db: ref.read(appDatabaseProvider),
       bundle: bundle,
+      selectedItemIds: _selectedPatchItemIds,
     );
     setState(() {
       _pendingPatch = null;
-      _pendingPatchLines = const [];
+      _pendingPatchItems = const [];
+      _selectedPatchItemIds.clear();
+      _expandedPatchItemIds.clear();
     });
     if (mounted) {
       showZmSnackBar(context, results.join('；'));
@@ -825,8 +998,159 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
     await prefs.setString(_kAccessMode, next.name);
   }
 
+  // ---- 快捷引用动作（适配手机小屏，少打字直达核心工具） ----
+
+  Future<void> _pickVolumeToQuote() async {
+    final bundle = await ref
+        .read(novelRepositoryProvider)
+        .loadBundle(widget.novelId);
+    if (!mounted || bundle == null) return;
+    final chosen = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 14, 16, 6),
+              child: Text(
+                '选择要让助手查阅的卷纲',
+                style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
+              ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.menu_book_outlined),
+              title: const Text('全书各卷卷纲概览'),
+              onTap: () => Navigator.of(ctx).pop('all'),
+            ),
+            for (final v in bundle.volumes)
+              ListTile(
+                leading: const Icon(Icons.layers_outlined),
+                title: Text('第${v.volume.sortOrder}卷：${v.volume.name}'),
+                subtitle: Text(
+                  '${v.chapters.length} 章 · ${(v.volume.outline ?? '').trim().isEmpty ? '无卷纲' : '有卷纲'}',
+                ),
+                onTap: () => Navigator.of(ctx).pop(v.volume.name),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (chosen == null || !mounted) return;
+    final prompt = chosen == 'all'
+        ? '请调用本地工具读取全书各卷完整卷纲，帮我分析整体节奏与后续发展建议：'
+        : '请调用本地工具读取《$chosen》的完整卷纲和章节细纲，帮我：';
+    _insertToInput(prompt);
+  }
+
+  Future<void> _pickChapterToQuote() async {
+    final bundle = await ref
+        .read(novelRepositoryProvider)
+        .loadBundle(widget.novelId);
+    if (!mounted || bundle == null) return;
+    final hasRef = (bundle.novel.sourceProfileId ?? '').trim().isNotEmpty;
+    final chCtrl = TextEditingController(
+      text: bundle.allChaptersInOrder.isNotEmpty
+          ? '${bundle.allChaptersInOrder.length}'
+          : '1',
+    );
+    var source = 'novel';
+    var mode = 'full';
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          title: const Text('引用章节正文 / 细纲'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (hasRef) ...[
+                SegmentedButton<String>(
+                  showSelectedIcon: false,
+                  segments: const [
+                    ButtonSegment(value: 'novel', label: Text('本作章节')),
+                    ButtonSegment(value: 'reference', label: Text('关联原作')),
+                  ],
+                  selected: {source},
+                  onSelectionChanged: (s) => setLocal(() => source = s.first),
+                ),
+                const SizedBox(height: 10),
+              ],
+              TextField(
+                controller: chCtrl,
+                decoration: const InputDecoration(
+                  labelText: '章号、范围或章名',
+                  hintText: '如 12 或 248-250',
+                ),
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 6,
+                children: [
+                  ChoiceChip(
+                    label: const Text('完整正文'),
+                    selected: mode == 'full',
+                    onSelected: (_) => setLocal(() => mode = 'full'),
+                  ),
+                  if (source == 'novel')
+                    ChoiceChip(
+                      label: const Text('细纲摘要'),
+                      selected: mode == 'outline',
+                      onSelected: (_) => setLocal(() => mode = 'outline'),
+                    ),
+                  ChoiceChip(
+                    label: const Text('末尾节选'),
+                    selected: mode == 'tail',
+                    onSelected: (_) => setLocal(() => mode = 'tail'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('填入提问栏'),
+            ),
+          ],
+        ),
+      ),
+    );
+    final chapterStr = chCtrl.text.trim();
+    chCtrl.dispose();
+    if (ok != true || chapterStr.isEmpty || !mounted) return;
+    final srcLabel = source == 'reference' ? '原作' : '本作';
+    final modeLabel = mode == 'outline'
+        ? '细纲与摘要'
+        : mode == 'tail'
+        ? '正文末尾'
+        : '完整原文';
+    _insertToInput('请调用本地工具读取$srcLabel第$chapterStr章的$modeLabel，帮我：');
+  }
+
+  void _insertToInput(String text) {
+    final cur = _inputCtrl.text.trim();
+    final next = cur.isEmpty ? text : '$cur\n$text';
+    _inputCtrl.text = next;
+    _inputCtrl.selection = TextSelection.collapsed(offset: next.length);
+  }
+
   @override
   Widget build(BuildContext context) {
+    ref.listen<int>(arcExpansionTriggerProvider(widget.novelId), (prev, next) {
+      if (next > _handledExpansionTrigger) {
+        _handledExpansionTrigger = next;
+        unawaited(_openArcExpansion());
+      }
+    });
+
     if (_loading) return const Center(child: CircularProgressIndicator());
     final thread = _thread;
     if (thread == null) return const SizedBox.shrink();
@@ -838,10 +1162,20 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
     final compactWidth = media.size.width < 460;
     final compactHeight =
         media.size.height < 700 || media.viewInsets.bottom > 0;
+    final keyboardOpen = media.viewInsets.bottom > 0;
+
+    final String headerTitle;
+    if (_isArcExpansion) {
+      headerTitle = compactWidth ? '新卷共创' : '新卷增量共创';
+    } else if (_isCreation) {
+      headerTitle = compactWidth ? '立项助手' : '立项共创助手';
+    } else {
+      headerTitle = '写作助手';
+    }
 
     return Column(
       children: [
-        // 顶栏（清晰模型胶囊 + 清空对话）
+        // 顶栏（清晰模式切换 + 模型胶囊 + Effort + 清空/放弃）
         Container(
           padding: EdgeInsets.symmetric(
             horizontal: compactWidth ? 10 : 12,
@@ -864,9 +1198,7 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
               ),
               const SizedBox(width: 6),
               Text(
-                _isCreation
-                    ? (compactWidth ? '立项助手' : '立项共创助手')
-                    : '写作助手',
+                headerTitle,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(fontWeight: FontWeight.w600),
@@ -880,6 +1212,39 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
+                        if (_isArcExpansion) ...[
+                          ActionChip(
+                            avatar: const Icon(Icons.chat_outlined, size: 15),
+                            padding: compactWidth
+                                ? const EdgeInsets.symmetric(horizontal: 4)
+                                : null,
+                            label: const Text(
+                              '返回助手',
+                              style: TextStyle(fontSize: 12),
+                            ),
+                            visualDensity: VisualDensity.compact,
+                            onPressed: _streaming ? null : _switchToWritingThread,
+                          ),
+                          const SizedBox(width: 6),
+                        ] else if (!_isCreation) ...[
+                          ActionChip(
+                            avatar: Icon(
+                              Icons.add_box_outlined,
+                              size: 15,
+                              color: cs.primary,
+                            ),
+                            padding: compactWidth
+                                ? const EdgeInsets.symmetric(horizontal: 4)
+                                : null,
+                            label: Text(
+                              _hasExpansionDraft ? '继续新卷' : '规划新卷',
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                            visualDensity: VisualDensity.compact,
+                            onPressed: _streaming ? null : _openArcExpansion,
+                          ),
+                          const SizedBox(width: 6),
+                        ],
                         ActionChip(
                           avatar: const Icon(Icons.memory_rounded, size: 15),
                           padding: compactWidth
@@ -887,7 +1252,7 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
                               : null,
                           label: ConstrainedBox(
                             constraints: BoxConstraints(
-                              maxWidth: compactWidth ? 88 : 120,
+                              maxWidth: compactWidth ? 84 : 120,
                             ),
                             child: Text(
                               activeProvider?.modelName ?? '未配模型',
@@ -919,7 +1284,16 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
                   ),
                 ),
               ),
-              if (!_isCreation)
+              if (_isArcExpansion)
+                IconButton(
+                  tooltip: '放弃草稿',
+                  visualDensity: compactWidth
+                      ? VisualDensity.compact
+                      : VisualDensity.standard,
+                  icon: const Icon(Icons.delete_outline, size: 20),
+                  onPressed: _streaming ? null : _discardArcExpansion,
+                )
+              else if (!_isCreation)
                 IconButton(
                   tooltip: '清空对话记录',
                   visualDensity: compactWidth
@@ -934,7 +1308,13 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
                       confirmLabel: '清空',
                       destructive: true,
                     );
-                    if (ok) await db.clearChatMessages(thread.id);
+                    if (ok) {
+                      _sentDynamicPrefixByMsgId.clear();
+                      _lastDynamicFingerprint = null;
+                      _messageToolTraces.clear();
+                      _messageThinkings.clear();
+                      await db.clearChatMessages(thread.id);
+                    }
                   },
                 ),
             ],
@@ -951,6 +1331,14 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
             builder: (context, snap) {
               final msgs = snap.data ?? const [];
               final footerCards = <Widget>[
+                if (_isArcExpansion &&
+                    _engine != null &&
+                    _engine!.state.phase == CreationPhase.collecting &&
+                    _engine!.state.brief.trim().isEmpty)
+                  _ArcExpansionStarterCard(
+                    skipsClarification: thread.skipsClarification,
+                    onToggleSkip: _toggleSkipClarification,
+                  ),
                 if (_isCreation && _engine != null) ...[
                   if (_engine!.state.phase == CreationPhase.proposing &&
                       _engine!.state.proposal != null)
@@ -967,6 +1355,7 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
                       state: _engine!.state,
                       progress: _engine!.outlineProgress,
                       busy: _streaming,
+                      isExpansion: _isArcExpansion,
                       onGenerateVolumeBatch: () =>
                           _runCreationStream(CreationStreamKind.volumeBatch),
                       onGenerateChapterBatch: () =>
@@ -997,56 +1386,35 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
                     ),
                 ],
                 if (!_isCreation && _pendingPatch != null)
-                  Card(
-                    margin: const EdgeInsets.symmetric(vertical: 6),
-                    color: cs.primaryContainer.withValues(alpha: 0.35),
-                    child: Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Icon(Icons.edit_note_rounded, color: cs.primary),
-                              const SizedBox(width: 6),
-                              Expanded(
-                                child: Text(
-                                  _pendingPatch!.summary ?? '写作助手提议修改以下设定',
-                                  style: const TextStyle(
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 6),
-                          for (final line in _pendingPatchLines)
-                            Padding(
-                              padding: const EdgeInsets.only(bottom: 2),
-                              child: Text(
-                                '• $line',
-                                style: const TextStyle(fontSize: 12.5),
-                              ),
-                            ),
-                          const SizedBox(height: 8),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.end,
-                            children: [
-                              TextButton(
-                                onPressed: () =>
-                                    setState(() => _pendingPatch = null),
-                                child: const Text('忽略'),
-                              ),
-                              const SizedBox(width: 8),
-                              FilledButton(
-                                onPressed: _applyPatch,
-                                child: const Text('确认应用'),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
+                  _PatchPreviewCard(
+                    summary: _pendingPatch!.summary ?? '写作助手提议修改以下设定与结构',
+                    items: _pendingPatchItems,
+                    selectedIds: _selectedPatchItemIds,
+                    expandedIds: _expandedPatchItemIds,
+                    onToggleSelect: (id, selected) {
+                      setState(() {
+                        if (selected) {
+                          _selectedPatchItemIds.add(id);
+                        } else {
+                          _selectedPatchItemIds.remove(id);
+                        }
+                      });
+                    },
+                    onToggleExpand: (id) {
+                      setState(() {
+                        if (_expandedPatchItemIds.contains(id)) {
+                          _expandedPatchItemIds.remove(id);
+                        } else {
+                          _expandedPatchItemIds.add(id);
+                        }
+                      });
+                    },
+                    onDismiss: () => setState(() {
+                      _pendingPatch = null;
+                      _pendingPatchItems = const [];
+                      _selectedPatchItemIds.clear();
+                    }),
+                    onApply: _applyPatch,
                   ),
               ];
               final hasLiveBubble = _streamingBuffer.isNotEmpty;
@@ -1073,12 +1441,16 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
                       final thinking = m.role == 'user'
                           ? null
                           : _messageThinkings[m.id];
+                      final traces = m.role == 'user'
+                          ? null
+                          : _messageToolTraces[m.id];
                       return _Bubble(
                         isUser: m.role == 'user',
                         text: m.content,
                         thinkingText: thinking?.text,
                         thinkingSeconds: thinking?.seconds ?? 0,
                         thinkingUsage: thinking?.usage,
+                        toolTraces: traces,
                       );
                     },
                   ),
@@ -1124,7 +1496,58 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
             ),
           ),
 
-        // 底部输入胶囊（写作助手仅在此保留唯一的只读/读写权限胶囊，杜绝重复开关）
+        // 手机快捷引用条（键盘弹起时不额外占位，保底输入框空间）
+        if (!_isCreation && !(compactHeight && keyboardOpen))
+          Container(
+            width: double.infinity,
+            padding: EdgeInsets.fromLTRB(
+              compactWidth ? 10 : 12,
+              4,
+              compactWidth ? 10 : 12,
+              2,
+            ),
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 820),
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      _QuickActionChip(
+                        icon: Icons.layers_outlined,
+                        label: '查卷纲',
+                        onPressed: _streaming ? null : _pickVolumeToQuote,
+                      ),
+                      const SizedBox(width: 6),
+                      _QuickActionChip(
+                        icon: Icons.chrome_reader_mode_outlined,
+                        label: '查原文',
+                        onPressed: _streaming ? null : _pickChapterToQuote,
+                      ),
+                      const SizedBox(width: 6),
+                      _QuickActionChip(
+                        icon: Icons.bookmark_added_outlined,
+                        label: '巡检伏笔',
+                        onPressed: _streaming
+                            ? null
+                            : () => _insertToInput(
+                                '请调用本地工具查阅全书未回收伏笔台账和各卷卷纲，检查是否存在遗漏或时间线冲突，并建议后续章节如何回收。',
+                              ),
+                      ),
+                      const SizedBox(width: 6),
+                      _QuickActionChip(
+                        icon: Icons.auto_awesome_outlined,
+                        label: _hasExpansionDraft ? '继续规划新卷' : '新卷共创',
+                        onPressed: _streaming ? null : _openArcExpansion,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+        // 底部输入胶囊（写作助手仅在此保留唯一的只读/读写权限胶囊）
         Container(
           padding: EdgeInsets.fromLTRB(
             compactWidth ? 10 : 12,
@@ -1171,9 +1594,11 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
                       minLines: 1,
                       maxLines: 5,
                       decoration: InputDecoration(
-                        hintText: _isCreation
+                        hintText: _isArcExpansion
+                            ? '描述下一卷想写的剧情走向、新角色或对提案的修改意见…'
+                            : _isCreation
                             ? '回答澄清问题，或输入对结构/蓝图的修订意见…'
-                            : '向写作助手提问或提出设定修改需求…',
+                            : '向写作助手提问、查卷纲/原文，或提出修改需求…',
                         border: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(
                             AppTokens.radiusCapsule,
@@ -1211,47 +1636,363 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
   }
 }
 
-class _Bubble extends StatelessWidget {
+class _QuickActionChip extends StatelessWidget {
+  const _QuickActionChip({
+    required this.icon,
+    required this.label,
+    this.onPressed,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return ActionChip(
+      avatar: Icon(icon, size: 14),
+      label: Text(label, style: const TextStyle(fontSize: 11.5)),
+      visualDensity: const VisualDensity(horizontal: -2, vertical: -3),
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      onPressed: onPressed,
+    );
+  }
+}
+
+class _ArcExpansionStarterCard extends StatelessWidget {
+  const _ArcExpansionStarterCard({
+    required this.skipsClarification,
+    required this.onToggleSkip,
+  });
+
+  final bool skipsClarification;
+  final ValueChanged<bool> onToggleSkip;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Card(
+      margin: const EdgeInsets.symmetric(vertical: 6),
+      color: cs.primaryContainer.withValues(alpha: 0.25),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.auto_awesome_rounded, size: 18, color: cs.primary),
+                const SizedBox(width: 6),
+                const Expanded(
+                  child: Text(
+                    '新卷增量共创已就绪',
+                    style: TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '已自动锚定前文各卷卷纲、现有角色名录、未回收伏笔与最新正文断点。请在下方直接输入新卷构想（或粘贴需求），我会引导生成卷章提案、蓝图与分批细纲，并在确认后无损追加到作品末尾。',
+              style: TextStyle(
+                fontSize: 12.5,
+                height: 1.45,
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                FilterChip(
+                  label: const Text(
+                    '跳过问答直接规划结构',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                  selected: skipsClarification,
+                  onSelected: onToggleSkip,
+                  visualDensity: VisualDensity.compact,
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _PatchPreviewCard extends StatelessWidget {
+  const _PatchPreviewCard({
+    required this.summary,
+    required this.items,
+    required this.selectedIds,
+    required this.expandedIds,
+    required this.onToggleSelect,
+    required this.onToggleExpand,
+    required this.onDismiss,
+    required this.onApply,
+  });
+
+  final String summary;
+  final List<AssistantPatchPreviewItem> items;
+  final Set<String> selectedIds;
+  final Set<String> expandedIds;
+  final void Function(String id, bool selected) onToggleSelect;
+  final ValueChanged<String> onToggleExpand;
+  final VoidCallback onDismiss;
+  final VoidCallback onApply;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Card(
+      margin: const EdgeInsets.symmetric(vertical: 6),
+      color: cs.primaryContainer.withValues(alpha: 0.35),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.edit_note_rounded, color: cs.primary),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    summary,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            for (final item in items)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        SizedBox(
+                          width: 24,
+                          height: 24,
+                          child: Checkbox(
+                            value: selectedIds.contains(item.id),
+                            visualDensity: VisualDensity.compact,
+                            onChanged: item.isWarning
+                                ? null
+                                : (v) => onToggleSelect(item.id, v ?? false),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: InkWell(
+                            onTap: (item.detail ?? '').isEmpty
+                                ? null
+                                : () => onToggleExpand(item.id),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 2),
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      item.title,
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        color: item.isWarning
+                                            ? cs.error
+                                            : cs.onSurface,
+                                      ),
+                                    ),
+                                  ),
+                                  if ((item.detail ?? '').isNotEmpty)
+                                    Icon(
+                                      expandedIds.contains(item.id)
+                                          ? Icons.expand_less
+                                          : Icons.expand_more,
+                                      size: 16,
+                                      color: cs.onSurfaceVariant,
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if ((item.detail ?? '').isNotEmpty &&
+                        expandedIds.contains(item.id))
+                      Container(
+                        width: double.infinity,
+                        margin: const EdgeInsets.only(left: 30, top: 4, bottom: 4),
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: cs.surface.withValues(alpha: 0.65),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          item.detail!,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            height: 1.45,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              alignment: WrapAlignment.end,
+              children: [
+                TextButton(
+                  onPressed: onDismiss,
+                  child: const Text('忽略'),
+                ),
+                FilledButton(
+                  onPressed: selectedIds.isEmpty ? null : onApply,
+                  child: Text('确认应用 (${selectedIds.length})'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _Bubble extends StatefulWidget {
   const _Bubble({
     required this.isUser,
     required this.text,
     this.thinkingText,
     this.thinkingSeconds = 0,
     this.thinkingUsage,
+    this.toolTraces,
   });
   final bool isUser;
   final String text;
   final String? thinkingText;
   final double thinkingSeconds;
   final UsageReport? thinkingUsage;
+  final List<String>? toolTraces;
+
+  @override
+  State<_Bubble> createState() => _BubbleState();
+}
+
+class _BubbleState extends State<_Bubble> {
+  bool _showTools = false;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final bg = isUser
+    final bg = widget.isUser
         ? cs.primary.withValues(alpha: isDark ? 0.72 : 0.92)
         : cs.surfaceContainerHighest.withValues(alpha: isDark ? 0.65 : 0.75);
-    final fg = isUser ? cs.onPrimary : cs.onSurface;
-    final hasThinking = !isUser && (thinkingText?.trim().isNotEmpty ?? false);
+    final fg = widget.isUser ? cs.onPrimary : cs.onSurface;
+    final hasThinking =
+        !widget.isUser && (widget.thinkingText?.trim().isNotEmpty ?? false);
+    final hasTools =
+        !widget.isUser && (widget.toolTraces?.isNotEmpty ?? false);
 
     return Align(
-      alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
+      alignment: widget.isUser ? Alignment.centerRight : Alignment.centerLeft,
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 620),
         child: Column(
-          crossAxisAlignment: isUser
+          crossAxisAlignment: widget.isUser
               ? CrossAxisAlignment.end
               : CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (hasTools)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    InkWell(
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: () => setState(() => _showTools = !_showTools),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: cs.secondaryContainer.withValues(alpha: 0.55),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.manage_search_rounded,
+                              size: 14,
+                              color: cs.onSecondaryContainer,
+                            ),
+                            const SizedBox(width: 4),
+                            Flexible(
+                              child: Text(
+                                '已查阅 ${widget.toolTraces!.length} 项本地资料',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: cs.onSecondaryContainer,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 2),
+                            Icon(
+                              _showTools
+                                  ? Icons.expand_less
+                                  : Icons.expand_more,
+                              size: 14,
+                              color: cs.onSecondaryContainer,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    if (_showTools)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4, left: 4),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            for (final t in widget.toolTraces!)
+                              Text(
+                                '• $t',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: cs.onSurfaceVariant,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+              ),
             if (hasThinking)
               Padding(
                 padding: const EdgeInsets.only(bottom: 6),
                 child: ThinkingProcessCard(
-                  staticText: thinkingText,
-                  staticElapsedSeconds: thinkingSeconds,
-                  staticUsage: thinkingUsage,
+                  staticText: widget.thinkingText,
+                  staticElapsedSeconds: widget.thinkingSeconds,
+                  staticUsage: widget.thinkingUsage,
                   maxExpandedHeight: 160,
                 ),
               ),
@@ -1264,15 +2005,19 @@ class _Bubble extends StatelessWidget {
                   topLeft: const Radius.circular(AppTokens.radiusBubble),
                   topRight: const Radius.circular(AppTokens.radiusBubble),
                   bottomLeft: Radius.circular(
-                    isUser ? AppTokens.radiusBubble : AppTokens.radiusTail,
+                    widget.isUser
+                        ? AppTokens.radiusBubble
+                        : AppTokens.radiusTail,
                   ),
                   bottomRight: Radius.circular(
-                    isUser ? AppTokens.radiusTail : AppTokens.radiusBubble,
+                    widget.isUser
+                        ? AppTokens.radiusTail
+                        : AppTokens.radiusBubble,
                   ),
                 ),
               ),
               child: SelectableText(
-                text,
+                widget.text,
                 style: TextStyle(color: fg, fontSize: 14, height: 1.55),
               ),
             ),

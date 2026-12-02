@@ -347,6 +347,8 @@ class VolumeOutlinePatch {
   }
 }
 
+enum CreationSessionMode { fullBook, arcExpansion }
+
 enum CreationPhase { collecting, proposing, blueprintReady, outlining, confirmed }
 
 enum CreationStreamKind {
@@ -361,9 +363,11 @@ enum CreationStreamKind {
 
 class CreationSessionState {
   CreationSessionState({
+    this.mode = CreationSessionMode.fullBook,
     this.phase = CreationPhase.collecting,
     this.brief = '',
     this.qaText = '',
+    this.existingBookAnchor = '',
     this.proposal,
     this.blueprint,
     this.volumesPerBatch = 3,
@@ -371,24 +375,34 @@ class CreationSessionState {
     this.autoContinue = false,
   });
 
+  CreationSessionMode mode;
   CreationPhase phase;
   String brief;
   String qaText;
+  String existingBookAnchor;
   StructureProposal? proposal;
   NovelBlueprint? blueprint;
   int volumesPerBatch;
   int chaptersPerBatch;
   bool autoContinue;
 
+  bool get isExpansion => mode == CreationSessionMode.arcExpansion;
+
   factory CreationSessionState.fromJson(Map<String, dynamic> json) {
+    final modeStr = json['mode']?.toString() ?? 'fullBook';
+    final mode = CreationSessionMode.values
+        .where((m) => m.name == modeStr)
+        .firstOrNull ?? CreationSessionMode.fullBook;
     final phaseStr = json['phase']?.toString() ?? 'collecting';
     final phase = CreationPhase.values
         .where((p) => p.name == phaseStr)
         .firstOrNull ?? CreationPhase.collecting;
     return CreationSessionState(
+      mode: mode,
       phase: phase,
       brief: json['brief']?.toString() ?? '',
       qaText: json['qaText']?.toString() ?? '',
+      existingBookAnchor: json['existingBookAnchor']?.toString() ?? '',
       proposal: json['proposal'] is Map<String, dynamic>
           ? StructureProposal.fromJson(json['proposal'] as Map<String, dynamic>)
           : null,
@@ -402,9 +416,12 @@ class CreationSessionState {
   }
 
   Map<String, dynamic> toJson() => {
+    'mode': mode.name,
     'phase': phase.name,
     'brief': brief,
     'qaText': qaText,
+    if (existingBookAnchor.isNotEmpty)
+      'existingBookAnchor': existingBookAnchor,
     if (proposal != null) 'proposal': proposal!.toJson(),
     if (blueprint != null) 'blueprint': blueprint!.toJson(),
     'volumesPerBatch': volumesPerBatch,

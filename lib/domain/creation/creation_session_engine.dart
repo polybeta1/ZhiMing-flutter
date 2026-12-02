@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:drift/drift.dart' show Value;
 import 'package:uuid/uuid.dart';
 
@@ -6,6 +8,22 @@ import '../../core/llm/llm_json_parser.dart';
 import '../../core/prompts/prompt_limits.dart';
 import '../models/blueprint_models.dart';
 import '../models/novel_domain.dart';
+
+class ExpansionPersistSummary {
+  const ExpansionPersistSummary({
+    required this.volumes,
+    required this.chapters,
+    required this.characters,
+    required this.worldEntries,
+    required this.foreshadowings,
+  });
+
+  final int volumes;
+  final int chapters;
+  final int characters;
+  final int worldEntries;
+  final int foreshadowings;
+}
 
 class OutlineProgress {
   const OutlineProgress({
@@ -359,6 +377,196 @@ class CreationSessionEngine {
     return out;
   }
 
+  /// 构建「增量新卷共创」前情锚点：凝练前文卷纲、现有角色、未回收伏笔与最新正文断点，确保新卷严丝合缝衔接
+  static String buildExpansionAnchor(
+    NovelBundle bundle, {
+    String? sourceContext,
+  }) {
+    final lines = <String>[
+      '【增量新卷共创模式 · 重要约束】',
+      '本书《${bundle.novel.title}》已在创作中，共 ${bundle.volumes.length} 卷 ${bundle.allChaptersInOrder.length} 章。',
+      '本次仅规划「紧接现有最后一卷之后的新增卷与新章节」，请勿推翻或重复生成既有卷章，新卷编号请顺延接在第 ${bundle.volumes.length} 卷之后。',
+    ];
+    if (bundle.novel.synopsis.trim().isNotEmpty) {
+      lines.add('【既有作品梗概】\n${bundle.novel.synopsis.trim()}');
+    }
+    if ((bundle.novel.styleGuide ?? '').trim().isNotEmpty) {
+      lines.add('【既有风格约束】\n${bundle.novel.styleGuide!.trim()}');
+    }
+    if (bundle.volumes.isNotEmpty) {
+      final volLines = <String>[];
+      for (final v in bundle.volumes) {
+        final outline = (v.volume.outline ?? '').trim();
+        final excerpt = outline.length > 220
+            ? '${outline.substring(0, 220)}…'
+            : outline;
+        final chTitles = v.chapters.map((c) => c.chapter.title).toList();
+        final chHead = chTitles.length > 6
+            ? '${chTitles.take(3).join('、')}…${chTitles.skip(chTitles.length - 3).join('、')}'
+            : chTitles.join('、');
+        volLines.add(
+          '◇ 第${v.volume.sortOrder}卷 ${v.volume.name}（${v.chapters.length}章）'
+          '${chHead.isEmpty ? '' : '：$chHead'}'
+          '${excerpt.isEmpty ? '' : '\n  卷纲摘要：$excerpt'}',
+        );
+      }
+      lines.add('【已有各卷结构与卷纲】\n${volLines.join('\n')}');
+    }
+    if (bundle.characters.isNotEmpty) {
+      final charLines = bundle.characters.take(24).map((c) {
+        final bits = <String>[
+          if ((c.personality ?? '').trim().isNotEmpty) '性格：${c.personality!.trim()}',
+          if ((c.currentGoal ?? '').trim().isNotEmpty) '目标：${c.currentGoal!.trim()}',
+          if ((c.currentLocation ?? '').trim().isNotEmpty) '位置：${c.currentLocation!.trim()}',
+        ];
+        return '- ${c.name}${bits.isEmpty ? '' : '（${bits.join('｜')}）'}';
+      }).join('\n');
+      lines.add('【已有角色名录（仅新增新出场角色，已有角色保持一致）】\n$charLines');
+    }
+    final openFs = bundle.foreshadowings
+        .where((f) => f.status == 'open')
+        .toList();
+    if (openFs.isNotEmpty) {
+      final fsLines = openFs.take(20).map((f) {
+        final plan = (f.plannedResolve ?? '').trim();
+        return '- ${f.title}${plan.isEmpty ? '' : '（计划回收：$plan）'}';
+      }).join('\n');
+      lines.add('【当前未回收伏笔（新卷可自然承接回收）】\n$fsLines');
+    }
+    final written = bundle.allChaptersInOrder
+        .where((c) => c.chapter.content.trim().isNotEmpty)
+        .toList();
+    if (written.isNotEmpty) {
+      final last = written.last;
+      final body = last.chapter.content.trim();
+      final tail = body.length > 600 ? '……${body.substring(body.length - 600)}' : body;
+      lines.add('【最新已写章末尾断点（《${last.chapter.title}》）】\n$tail');
+    }
+    if (sourceContext != null && sourceContext.trim().isNotEmpty) {
+      final src = sourceContext.trim();
+      final capped = src.length > 2500 ? '${src.substring(0, 2500)}…' : src;
+      lines.add('【关联原作参考】\n$capped');
+    }
+    return lines.join('\n\n');
+  }
+
+  /// KV Cache 友好的分批生成静态前缀（书名、梗概、文风、思路、角色、全卷结构、前情锚点、原作窗口）
+  String staticBatchContext({String? sourceWindow}) {
+    final bp = state.blueprint;
+    if (bp == null) return '';
+    final lines = <String>[];
+    if ((bp.titleSuggestion ?? '').isNotEmpty) {
+      lines.add('【书名】${bp.titleSuggestion}');
+    }
+    if ((bp.synopsis ?? '').isNotEmpty) lines.add('【梗概】${bp.synopsis}');
+    if ((bp.styleGuide ?? '').isNotEmpty) lines.add('【文风约束】${bp.styleGuide}');
+    final concept = state.proposal?.concept ?? '';
+    if (concept.isNotEmpty) {
+      final capped = concept.length > PromptLimits.requiredFieldCap
+          ? concept.substring(0, PromptLimits.requiredFieldCap)
+          : concept;
+      lines.add('【已确认的故事思路】\n$capped');
+    }
+    if (state.isExpansion && state.existingBookAnchor.trim().isNotEmpty) {
+      lines.add(state.existingBookAnchor.trim());
+    }
+    final chars = bp.characters
+        .where((c) => (c.name ?? '').trim().isNotEmpty)
+        .map((c) => '${c.name!.trim()}（${c.role ?? '角色'}）')
+        .toList();
+    if (chars.isNotEmpty) lines.add('【角色】${chars.join('、')}');
+    if (sourceWindow != null && sourceWindow.trim().isNotEmpty) {
+      lines.add('【原作时间窗】\n${sourceWindow.trim()}');
+    }
+    final structure = <String>[];
+    for (var i = 0; i < bp.volumes.length; i++) {
+      final v = bp.volumes[i];
+      final name = (v.name ?? '').isNotEmpty ? v.name! : '第${i + 1}卷';
+      final titles = v.chapters
+          .map((c) => c.title ?? '')
+          .where((s) => s.isNotEmpty)
+          .join('、');
+      structure.add(
+        titles.isEmpty
+            ? '◇ $name（${v.chapters.length} 章）'
+            : '◇ $name（${v.chapters.length} 章）：$titles',
+      );
+    }
+    if (structure.isNotEmpty) {
+      lines.add('【本次规划卷章结构】\n${structure.join('\n')}');
+    }
+    return lines.join('\n\n');
+  }
+
+  /// 分批卷纲生成动态上下文（放在 user 消息中，保持 system KV Prefix 不变）
+  String dynamicVolumeBatchContext(List<String> targets) {
+    final bp = state.blueprint;
+    if (bp == null) return '';
+    final lines = <String>[];
+    if (targets.isNotEmpty) {
+      lines.add('【本批优先生成卷】${targets.join('、')}');
+    }
+    for (final v in bp.volumes) {
+      if ((v.outline ?? '').trim().isNotEmpty) {
+        lines.add('【${v.name ?? '卷'}·已生成卷纲】${v.outline}');
+      }
+    }
+    return lines.join('\n\n');
+  }
+
+  /// 分批细纲生成动态上下文（放在 user 消息中，保持 system KV Prefix 不变）
+  String dynamicChapterBatchContext(List<String> targets) {
+    final bp = state.blueprint;
+    if (bp == null) return '';
+    final lines = <String>[];
+
+    for (var i = 0; i < bp.volumes.length; i++) {
+      final v = bp.volumes[i];
+      if ((v.outline ?? '').isEmpty) continue;
+      final hit = v.chapters.any(
+        (c) => targets.contains(c.title?.trim() ?? ''),
+      );
+      if (hit) {
+        lines.add('【${v.name ?? '第${i + 1}卷'}·卷纲】${v.outline}');
+      } else {
+        final short = v.outline!.length > 80
+            ? v.outline!.substring(0, 80)
+            : v.outline!;
+        lines.add('【${v.name ?? '第${i + 1}卷'}】$short');
+      }
+    }
+
+    final flat = [for (final v in bp.volumes) ...v.chapters];
+    final done = flat
+        .where((c) => (c.detailedOutline ?? '').trim().isNotEmpty)
+        .map((c) => '${c.title ?? ''}：${c.detailedOutline}')
+        .toList();
+    if (done.isNotEmpty) {
+      final recent = done.length > 5 ? done.sublist(done.length - 5) : done;
+      lines.add('【最近已生成细纲】\n${recent.join('\n')}');
+    }
+
+    final lastIdx = flat.lastIndexWhere(
+      (c) => targets.contains(c.title?.trim() ?? ''),
+    );
+    if (lastIdx >= 0 && lastIdx + 1 < flat.length) {
+      final upcoming = flat
+          .sublist(lastIdx + 1)
+          .map((c) => c.title ?? '')
+          .where((s) => s.isNotEmpty)
+          .toList();
+      if (upcoming.isNotEmpty) {
+        lines.add('【后续章节】\n${upcoming.join('\n')}');
+      }
+    }
+
+    final reveals = pendingForeshadows(targets);
+    if (reveals.isNotEmpty) {
+      lines.add('【需在本批揭晓的伏笔】\n${reveals.join('\n')}');
+    }
+    return lines.join('\n\n');
+  }
+
   String volumeBatchContext(List<String> targets, {String? sourceWindow}) {
     final bp = state.blueprint;
     if (bp == null) return '';
@@ -679,5 +887,228 @@ class CreationSessionEngine {
         }
       }
     });
+  }
+
+  /// 安全增量落库（专用于 `arcExpansion` 随时唤起新卷规划）：
+  /// - 绝不删除或重置既有卷、章节正文、角色或世界观；
+  /// - 仅在书元信息为空时补全；
+  /// - 角色与世界观按归一化名合并（已有角色仅补空白字段，新角色/新设定追加）；
+  /// - 新卷顺延接在现有最后一卷之后落库，并登记伏笔台账。
+  static Future<ExpansionPersistSummary> persistExpansionToDb({
+    required AppDatabase db,
+    required String novelId,
+    required NovelBlueprint blueprint,
+  }) async {
+    const uuid = Uuid();
+    final now = DateTime.now();
+    var addedVols = 0;
+    var addedChs = 0;
+    var addedChars = 0;
+    var addedWorlds = 0;
+    var addedFs = 0;
+
+    await db.transaction(() async {
+      final existingNovel = await db.getNovel(novelId);
+      if (existingNovel == null) return;
+
+      await (db.update(db.novels)..where((t) => t.id.equals(novelId))).write(
+        NovelsCompanion(
+          synopsis: (existingNovel.synopsis.trim().isEmpty &&
+                  (blueprint.synopsis ?? '').trim().isNotEmpty)
+              ? Value(blueprint.synopsis!.trim())
+              : const Value.absent(),
+          perspective: ((existingNovel.perspective ?? '').trim().isEmpty &&
+                  (blueprint.perspective ?? '').trim().isNotEmpty)
+              ? Value(blueprint.perspective!.trim())
+              : const Value.absent(),
+          styleGuide: ((existingNovel.styleGuide ?? '').trim().isEmpty &&
+                  (blueprint.styleGuide ?? '').trim().isNotEmpty)
+              ? Value(blueprint.styleGuide!.trim())
+              : const Value.absent(),
+          updatedAt: Value(now),
+        ),
+      );
+
+      // 角色：合并保护，只新增未知角色 & 补全已有角色的空白字段
+      final existingChars = await db.getCharacters(novelId);
+      final charByNorm = <String, Character>{};
+      for (final c in existingChars) {
+        final norm = stripNameDecoration(c.name);
+        if (norm.isNotEmpty) charByNorm[norm] = c;
+      }
+      var nextCharOrder = existingChars.isEmpty
+          ? 0
+          : existingChars.map((c) => c.sortOrder).reduce(math.max) + 1;
+
+      for (final item in blueprint.characters) {
+        final name = item.name?.trim() ?? '';
+        if (name.isEmpty) continue;
+        final norm = stripNameDecoration(name);
+        final hit = charByNorm[norm];
+        if (hit != null) {
+          final needApp =
+              (hit.appearance ?? '').trim().isEmpty &&
+              (item.appearance ?? '').trim().isNotEmpty;
+          final needPers =
+              (hit.personality ?? '').trim().isEmpty &&
+              (item.personality ?? '').trim().isNotEmpty;
+          final needBg =
+              (hit.background ?? '').trim().isEmpty &&
+              (item.role ?? '').trim().isNotEmpty;
+          final needGoal =
+              (hit.currentGoal ?? '').trim().isEmpty &&
+              (item.goal ?? '').trim().isNotEmpty;
+          if (needApp || needPers || needBg || needGoal) {
+            await (db.update(
+              db.characters,
+            )..where((t) => t.id.equals(hit.id))).write(
+              CharactersCompanion(
+                appearance: needApp
+                    ? Value(item.appearance!.trim())
+                    : const Value.absent(),
+                personality: needPers
+                    ? Value(item.personality!.trim())
+                    : const Value.absent(),
+                background: needBg
+                    ? Value('书中定位：${item.role!.trim()}')
+                    : const Value.absent(),
+                currentGoal: needGoal
+                    ? Value(item.goal!.trim())
+                    : const Value.absent(),
+              ),
+            );
+          }
+        } else {
+          await db.upsertCharacter(
+            CharactersCompanion.insert(
+              id: uuid.v4(),
+              novelId: novelId,
+              name: name,
+              appearance: Value(item.appearance),
+              personality: Value(item.personality),
+              background: Value(
+                (item.role ?? '').isNotEmpty ? '书中定位：${item.role}' : null,
+              ),
+              currentGoal: Value(item.goal),
+              isSceneRelevant: const Value(true),
+              sortOrder: Value(nextCharOrder++),
+            ),
+          );
+          addedChars++;
+        }
+      }
+
+      // 世界观：按名合并追加
+      final existingWorlds = await db.getWorldEntries(novelId);
+      final worldNames = existingWorlds
+          .map((w) => stripNameDecoration(w.name))
+          .toSet();
+      var wOrder = existingWorlds.isEmpty
+          ? 0
+          : existingWorlds.map((w) => w.sortOrder).reduce(math.max) + 1;
+      for (final item in blueprint.worldbuilding) {
+        final name = item.name?.trim() ?? '';
+        final norm = stripNameDecoration(name);
+        if (name.isEmpty || worldNames.contains(norm)) continue;
+        final cat = WorldCategories.all.contains(item.category)
+            ? item.category!
+            : '其他';
+        await db.upsertWorldEntry(
+          WorldEntriesCompanion.insert(
+            id: uuid.v4(),
+            novelId: novelId,
+            category: cat,
+            name: name,
+            content: Value(item.content ?? ''),
+            sortOrder: Value(wOrder++),
+          ),
+        );
+        worldNames.add(norm);
+        addedWorlds++;
+      }
+
+      // 卷与章：严格顺延接在现有最后一卷之后
+      final existingVols = await db.getVolumes(novelId);
+      final baseVolOrder = existingVols.isEmpty
+          ? 0
+          : existingVols.map((v) => v.sortOrder).reduce(math.max);
+
+      for (var v = 0; v < blueprint.volumes.length; v++) {
+        final vItem = blueprint.volumes[v];
+        final volId = uuid.v4();
+        final volOrder = baseVolOrder + v + 1;
+        await db.upsertVolume(
+          VolumesCompanion.insert(
+            id: volId,
+            novelId: novelId,
+            name: (vItem.name ?? '').trim().isNotEmpty
+                ? vItem.name!.trim()
+                : '第$volOrder卷',
+            outline: Value(vItem.outline),
+            emotionArcJson: Value(
+              (vItem.emotionArc ?? const []).isEmpty
+                  ? null
+                  : encodeStringList(vItem.emotionArc!),
+            ),
+            conflictLadderJson: Value(
+              ConflictRung.encodeList(vItem.conflictLadder ?? const []),
+            ),
+            infoGapJson: Value(InfoGap.encode(vItem.infoGap)),
+            sortOrder: volOrder,
+          ),
+        );
+        addedVols++;
+
+        for (var c = 0; c < vItem.chapters.length; c++) {
+          final cItem = vItem.chapters[c];
+          await db.upsertChapter(
+            ChaptersCompanion.insert(
+              id: uuid.v4(),
+              volumeId: volId,
+              title: (cItem.title ?? '').trim().isNotEmpty
+                  ? cItem.title!.trim()
+                  : '第${c + 1}章',
+              detailedOutline: Value(
+                (cItem.detailedOutline ?? '').trim().isEmpty
+                    ? null
+                    : cItem.detailedOutline!.trim(),
+              ),
+              sceneCardsJson: Value(
+                SceneCard.encodeList(cItem.sceneCards ?? const []),
+              ),
+              sortOrder: c + 1,
+              updatedAt: now,
+            ),
+          );
+          addedChs++;
+
+          for (final fs in cItem.foreshadowings ?? const <BlueprintForeshadow>[]) {
+            final fsTitle = fs.title?.trim() ?? '';
+            if (fsTitle.isEmpty) continue;
+            await db.upsertForeshadowing(
+              ForeshadowingsCompanion.insert(
+                id: uuid.v4(),
+                novelId: novelId,
+                title: fsTitle,
+                detail: Value(fs.detail),
+                plantedVolumeIndex: Value(volOrder),
+                plantedChapterOrder: Value(c + 1),
+                plannedResolve: Value(fs.revealIn),
+                createdAt: now,
+              ),
+            );
+            addedFs++;
+          }
+        }
+      }
+    });
+
+    return ExpansionPersistSummary(
+      volumes: addedVols,
+      chapters: addedChs,
+      characters: addedChars,
+      worldEntries: addedWorlds,
+      foreshadowings: addedFs,
+    );
   }
 }

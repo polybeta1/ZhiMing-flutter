@@ -193,6 +193,7 @@ class BlueprintActionPanel extends StatelessWidget {
     required this.onChaptersPerBatchChanged,
     required this.onEditBlueprint,
     required this.onConfirmPersist,
+    this.isExpansion = false,
   });
 
   final CreationSessionState state;
@@ -205,6 +206,7 @@ class BlueprintActionPanel extends StatelessWidget {
   final ValueChanged<int> onChaptersPerBatchChanged;
   final VoidCallback onEditBlueprint;
   final VoidCallback onConfirmPersist;
+  final bool isExpansion;
 
   @override
   Widget build(BuildContext context) {
@@ -233,7 +235,9 @@ class BlueprintActionPanel extends StatelessWidget {
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
-                    '《${bp.titleSuggestion ?? '未命名蓝图'}》 · ${bp.characters.length} 角色 · ${bp.worldbuilding.length} 设定',
+                    isExpansion
+                        ? '新卷规划 · ${bp.volumes.length} 卷 · ${bp.characters.length} 角色'
+                        : '《${bp.titleSuggestion ?? '未命名蓝图'}》 · ${bp.characters.length} 角色 · ${bp.worldbuilding.length} 设定',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(fontWeight: FontWeight.w600),
@@ -249,6 +253,16 @@ class BlueprintActionPanel extends StatelessWidget {
                 ),
               ],
             ),
+            if (isExpansion) ...[
+              const SizedBox(height: 2),
+              Text(
+                '增量规划模式 · 保留现有卷章与角色，新卷顺延接入',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: cs.primary,
+                  fontSize: 11.5,
+                ),
+              ),
+            ],
             const SizedBox(height: 6),
             Text(
               '卷纲：${progress.volumeDone}/${progress.volumeTotal}  ·  章细纲：${progress.outlineDone}/${progress.outlineTotal}',
@@ -312,7 +326,7 @@ class BlueprintActionPanel extends StatelessWidget {
                 FilledButton.icon(
                   onPressed: busy ? null : onConfirmPersist,
                   icon: const Icon(Icons.check_circle_outline, size: 16),
-                  label: const Text('创建作品落库'),
+                  label: Text(isExpansion ? '增量落库新卷' : '创建作品落库'),
                 ),
               ],
             ),
