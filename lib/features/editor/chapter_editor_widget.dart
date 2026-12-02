@@ -36,9 +36,11 @@ import '../../domain/writing/fact_review_service.dart';
 import '../../domain/writing/prose_checker.dart';
 import '../../domain/writing/writing_director_composer.dart';
 import '../../domain/writing/writing_director_config.dart';
+import '../../domain/writing/zhuque_detector_service.dart';
 import '../app_settings/model_selector_sheet.dart';
 import 'draft_compare_dialog.dart';
 import 'fact_review_sheet.dart';
+import 'zhuque_detect_sheet.dart';
 
 /// 会话级文风选择三态（仅当前编辑会话生效，不落库）
 sealed class SessionStyleMode {
@@ -848,21 +850,26 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
 
   // ---- 划词精修 / 改写 / 润色 / 扩写 / 去AI味 ----
 
-  Future<void> _openRewriteDialog({String presetMode = '改写'}) async {
+  Future<void> _openRewriteDialog({
+    String presetMode = '改写',
+    String? overrideSelection,
+    String? presetInstruction,
+  }) async {
     if (_isReadOnly) return;
     final provider = _activeProvider;
     if (provider == null) {
       showZmSnackBar(context, '请先在「设置 → 模型提供商」配置一个接口', isError: true);
       return;
     }
-    final initialSelection = _selectedText.isNotEmpty
-        ? _selectedText
-        : _textCtrl.text;
+    final initialSelection =
+        (overrideSelection != null && overrideSelection.isNotEmpty)
+        ? overrideSelection
+        : (_selectedText.isNotEmpty ? _selectedText : _textCtrl.text);
     var mode = presetMode;
     var variantCount = 1;
     var effort = _sessionEffort;
     final selCtrl = TextEditingController(text: initialSelection);
-    final instrCtrl = TextEditingController();
+    final instrCtrl = TextEditingController(text: presetInstruction ?? '');
 
     final req = await showDialog<_RewriteRequest>(
       context: context,
@@ -1702,6 +1709,62 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
     );
   }
 
+  // ---- 腾讯朱雀第三方 AI 检测 ----
+
+  bool _locateSegmentInEditor(ZhuqueSegmentLabel seg) {
+    final full = _textCtrl.text;
+    if (full.isEmpty || seg.text.isEmpty) return false;
+    var start = -1;
+    var end = -1;
+    if (seg.startPos >= 0 &&
+        seg.endPos > seg.startPos &&
+        seg.endPos <= full.length &&
+        full.substring(seg.startPos, seg.endPos) == seg.text) {
+      start = seg.startPos;
+      end = seg.endPos;
+    } else {
+      final idx = full.indexOf(seg.text);
+      if (idx != -1) {
+        start = idx;
+        end = idx + seg.text.length;
+      }
+    }
+    if (start == -1 || end <= start) {
+      showZmSnackBar(context, '正文已变动，未能精确匹配该片段位置');
+      return false;
+    }
+    _textCtrl.selection = TextSelection(baseOffset: start, extentOffset: end);
+    showZmSnackBar(context, '已在正文中选中第 #${seg.order} 片段（${seg.labelText}）');
+    return true;
+  }
+
+  Future<void> _openZhuqueDetect() async {
+    final ch = _chapter;
+    if (ch == null) return;
+    await showZhuqueDetectSheet(
+      context,
+      chapterId: ch.id,
+      chapterTitle: ch.title,
+      fullText: _textCtrl.text,
+      selectedText: _selectedText,
+      isReadOnly: _isReadOnly,
+      hasActiveProvider: _activeProvider != null,
+      onLocateSegment: _locateSegmentInEditor,
+      onDeAiSegment: (seg) {
+        _locateSegmentInEditor(seg);
+        unawaited(
+          _openRewriteDialog(
+            presetMode: '去AI味',
+            overrideSelection: seg.text,
+            presetInstruction:
+                '该片段在腾讯朱雀 AI 检测中被判定为「${seg.labelText}」（AIGC值 ${(seg.conf * 100).toStringAsFixed(1)}%），'
+                '请重点消除模板化与规整 AI 句式，增强人类叙述节奏、具体动作细节与情绪落差，同时严格保持原情节与人设不变。',
+          ),
+        );
+      },
+    );
+  }
+
   // ---- 版本快照 ----
 
   Future<void> _openSnapshots() async {
@@ -2430,6 +2493,23 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
                               fontSize: 12,
                               color: cs.onSurfaceVariant,
                             ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        TextButton.icon(
+                          style: const ButtonStyle(
+                            visualDensity: VisualDensity.compact,
+                            padding: WidgetStatePropertyAll(
+                              EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                            ),
+                          ),
+                          onPressed: _openZhuqueDetect,
+                          icon: const Icon(Icons.radar_rounded, size: 16),
+                          label: const Text(
+                            '朱雀检测',
+                            style: TextStyle(fontSize: 12),
                           ),
                         ),
                       ],
@@ -2464,10 +2544,8 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
                           ),
                           const SizedBox(height: 6),
                         ],
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 6,
-                          alignment: WrapAlignment.center,
+                        _buildBottomActionRow(
+                          tightHeight: tightHeight,
                           children: [
                             FilledButton.icon(
                               onPressed: _openContinueDialog,
@@ -2561,6 +2639,14 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
                               label: const Text('事实审稿'),
                             ),
                             OutlinedButton.icon(
+                              onPressed: _openZhuqueDetect,
+                              icon: const Icon(
+                                Icons.radar_rounded,
+                                size: 18,
+                              ),
+                              label: const Text('朱雀检测'),
+                            ),
+                            OutlinedButton.icon(
                               onPressed: _summarizing
                                   ? null
                                   : _openSummarySheet,
@@ -2579,6 +2665,31 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
           );
         },
       ),
+    );
+  }
+
+  Widget _buildBottomActionRow({
+    required bool tightHeight,
+    required List<Widget> children,
+  }) {
+    if (tightHeight) {
+      return SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: [
+            for (var i = 0; i < children.length; i++) ...[
+              if (i > 0) const SizedBox(width: 8),
+              children[i],
+            ],
+          ],
+        ),
+      );
+    }
+    return Wrap(
+      spacing: 8,
+      runSpacing: 6,
+      alignment: WrapAlignment.center,
+      children: children,
     );
   }
 

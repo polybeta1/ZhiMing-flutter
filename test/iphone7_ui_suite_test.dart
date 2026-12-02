@@ -14,8 +14,10 @@ import 'package:zhiming/core/storage/blob_store.dart';
 import 'package:zhiming/core/theme/app_theme.dart';
 import 'package:zhiming/domain/models/blueprint_models.dart';
 import 'package:zhiming/domain/models/style_models.dart';
+import 'package:zhiming/domain/writing/zhuque_detector_service.dart';
 import 'package:zhiming/features/assistant/assistant_chat_view.dart';
 import 'package:zhiming/features/editor/chapter_editor_widget.dart';
+import 'package:zhiming/features/editor/zhuque_detect_sheet.dart';
 import 'package:zhiming/features/library/library_page.dart';
 import 'package:zhiming/features/outline/outline_and_foreshadow_view.dart';
 import 'package:zhiming/features/settings_book/book_settings_view.dart';
@@ -772,6 +774,135 @@ void main() {
           await tester.tap(find.byTooltip('锁定防误改'));
           await flushAsyncAndPump(tester, rounds: 3);
           expect(find.text('已锁定'), findsOneWidget);
+        });
+
+        expect(errors, isEmpty);
+        await drainAndCloseDb(tester, db);
+      },
+    );
+
+    testWidgets(
+      '10. 腾讯朱雀 AI 检测按钮与结果面板在 375x667 下无溢出且可切换筛选',
+      (tester) async {
+        configureIPhone7(tester);
+        SharedPreferences.setMockInitialValues({});
+        final db = AppDatabase(NativeDatabase.memory());
+        final blobs = _MemoryBlobStore();
+        final vault = InMemoryApiKeyVault();
+        final now = DateTime(2026, 12, 2, 23, 30);
+        final longContent = List.filled(
+          25,
+          '夜色低垂，旧铁门在风里发出细碎的嘎吱声。他停下脚步，确认四周无人。',
+        ).join();
+
+        final cachedReport = ZhuqueDetectionResult(
+          confidence: 0.72,
+          humanRatio: 0.28,
+          aiRatio: 0.48,
+          suspectedAiRatio: 0.24,
+          segments: [
+            ZhuqueSegmentLabel(
+              text: longContent.substring(0, 120),
+              label: 1,
+              conf: 0.91,
+              order: 1,
+              startPos: 0,
+              endPos: 120,
+            ),
+            ZhuqueSegmentLabel(
+              text: longContent.substring(120, 260),
+              label: 2,
+              conf: 0.56,
+              order: 2,
+              startPos: 120,
+              endPos: 260,
+            ),
+            ZhuqueSegmentLabel(
+              text: longContent.substring(260),
+              label: 0,
+              conf: 0.14,
+              order: 3,
+              startPos: 260,
+              endPos: longContent.length,
+            ),
+          ],
+          contentType: 0,
+          availableUses: 9,
+          detectedAt: now,
+          analyzedUnits: longContent.length,
+        );
+
+        await tester.runAsync(() async {
+          final prefs = await SharedPreferences.getInstance();
+          await ZhuqueLocalStore.saveTodayRemainingUses(prefs, 9, now: now);
+          await ZhuqueLocalStore.saveChapterResult(
+            prefs,
+            chapterId: 'ch-zq',
+            textHash: ZhuqueLocalStore.contentFingerprint(longContent),
+            result: cachedReport,
+          );
+          await db.upsertNovel(
+            NovelsCompanion.insert(
+              id: 'n-zq',
+              title: '朱雀测试小说',
+              genre: const Value('悬疑'),
+              createdAt: now,
+              updatedAt: now,
+            ),
+          );
+          await db.upsertVolume(
+            VolumesCompanion.insert(
+              id: 'v-zq',
+              novelId: 'n-zq',
+              name: '第一卷',
+              sortOrder: 1,
+            ),
+          );
+          await db.upsertChapter(
+            ChaptersCompanion.insert(
+              id: 'ch-zq',
+              volumeId: 'v-zq',
+              title: '第1章 朱雀小屏验证',
+              content: Value(longContent),
+              sortOrder: 1,
+              wordCount: Value(longContent.length),
+              updatedAt: now,
+            ),
+          );
+        });
+
+        final errors = await captureLayoutErrors(() async {
+          await tester.pumpWidget(
+            wrapIPhone7(
+              db: db,
+              blobs: blobs,
+              vault: vault,
+              home: const Scaffold(
+                body: ChapterEditorWidget(
+                  novelId: 'n-zq',
+                  chapterId: 'ch-zq',
+                ),
+              ),
+            ),
+          );
+          await flushAsyncAndPump(tester, rounds: 4);
+
+          expect(find.text('朱雀检测'), findsOneWidget);
+          final zqRect = tester.getRect(find.text('朱雀检测'));
+          expect(zqRect.right, lessThanOrEqualTo(iPhone7Width));
+
+          await tester.ensureVisible(find.text('朱雀检测'));
+          await tester.tap(find.text('朱雀检测'));
+          await flushAsyncAndPump(tester, rounds: 4);
+
+          expect(find.byType(ZhuqueDetectSheet), findsOneWidget);
+          expect(find.text('72%'), findsOneWidget);
+          expect(find.text('全部 (3)'), findsOneWidget);
+
+          await tester.tap(find.text('高危AI (1)'));
+          await tester.pump();
+          expect(find.text('#1'), findsOneWidget);
+          expect(find.text('#3'), findsNothing);
         });
 
         expect(errors, isEmpty);
